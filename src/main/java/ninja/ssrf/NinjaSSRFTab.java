@@ -29,6 +29,8 @@ public class NinjaSSRFTab extends JPanel implements ITab {
 
     private static final Color URL_PARAM_COLOR = new Color(220, 240, 255);
     private static final Color BODY_PARAM_COLOR = new Color(255, 245, 220);
+    private static final Color COOKIE_COLOR = new Color(230, 255, 230);
+    private static final Color HEADER_COLOR = new Color(240, 230, 255);
     private static final int BATCH_SIZE = 50;
     private static final int BATCH_DELAY_MS = 120;
 
@@ -47,6 +49,10 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             new DefaultHighlighter.DefaultHighlightPainter(new Color(173, 216, 230));
     private final Highlighter.HighlightPainter bodyHighlightPainter =
             new DefaultHighlighter.DefaultHighlightPainter(new Color(255, 228, 181));
+    private final Highlighter.HighlightPainter cookieHighlightPainter =
+            new DefaultHighlighter.DefaultHighlightPainter(new Color(144, 238, 144));
+    private final Highlighter.HighlightPainter headerHighlightPainter =
+            new DefaultHighlighter.DefaultHighlightPainter(new Color(200, 180, 255));
 
     private int lastProcessedHistoryIndex = 0;
     private volatile boolean scanning = false;
@@ -481,8 +487,7 @@ public class NinjaSSRFTab extends JPanel implements ITab {
                     inScopeCount++;
                     SSRFCandidate c = SSRFScanner.analyze(helpers, request, info, item);
                     if (c != null) {
-                        String key = c.getMethod() + "|" + c.getUrl();
-                        if (seenKeys.add(key)) {
+                        if (seenKeys.add(c.dedupeKey())) {
                             batch.add(c);
                         }
                     }
@@ -558,10 +563,23 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             return;
         }
         Highlighter h = requestArea.getHighlighter();
-        Highlighter.HighlightPainter painter =
-                c.getDetectionType() == SSRFCandidate.DetectionType.URL_PARAM
-                        ? urlHighlightPainter
-                        : bodyHighlightPainter;
+        Highlighter.HighlightPainter painter;
+        switch (c.getDetectionType()) {
+            case URL_PARAM:
+                painter = urlHighlightPainter;
+                break;
+            case COOKIE:
+                painter = cookieHighlightPainter;
+                break;
+            case HEADER:
+                painter = headerHighlightPainter;
+                break;
+            case BODY_PARAM:
+            case BODY_SCHEME:
+            default:
+                painter = bodyHighlightPainter;
+                break;
+        }
         try {
             h.addHighlight(hs, he, painter);
             requestArea.setCaretPosition(hs);
@@ -574,7 +592,7 @@ public class NinjaSSRFTab extends JPanel implements ITab {
         int row = table.getSelectedRow();
         if (row < 0 || row >= candidates.size()) return;
         SSRFCandidate c = candidates.get(row);
-        seenKeys.remove(c.getMethod() + "|" + c.getUrl());
+        seenKeys.remove(c.dedupeKey());
         candidates.remove(row);
         tableModel.fireTableRowsDeleted(row, row);
         requestArea.setText("");
@@ -694,7 +712,24 @@ public class NinjaSSRFTab extends JPanel implements ITab {
                 SSRFCandidate.DetectionType dt = (SSRFCandidate.DetectionType) value;
                 setText(dt.getLabel());
                 if (!isSelected) {
-                    setBackground(dt == SSRFCandidate.DetectionType.URL_PARAM ? URL_PARAM_COLOR : BODY_PARAM_COLOR);
+                    Color bg;
+                    switch (dt) {
+                        case URL_PARAM:
+                            bg = URL_PARAM_COLOR;
+                            break;
+                        case COOKIE:
+                            bg = COOKIE_COLOR;
+                            break;
+                        case HEADER:
+                            bg = HEADER_COLOR;
+                            break;
+                        case BODY_PARAM:
+                        case BODY_SCHEME:
+                        default:
+                            bg = BODY_PARAM_COLOR;
+                            break;
+                    }
+                    setBackground(bg);
                 }
             }
             return c;

@@ -2,6 +2,9 @@ package ninja.ssrf;
 
 import burp.IHttpRequestResponse;
 
+import java.net.URL;
+import java.util.Locale;
+
 /**
  * Represents a potential SSRF endpoint detected by scanning.
  * Includes offsets into the raw request for highlighting the matched pattern.
@@ -10,7 +13,10 @@ public class SSRFCandidate {
 
     public enum DetectionType {
         URL_PARAM("URL param"),
-        BODY_PARAM("Body param");
+        BODY_PARAM("Body param"),
+        COOKIE("Cookie"),
+        HEADER("Header"),
+        BODY_SCHEME("Body (raw)");
 
         private final String label;
 
@@ -27,20 +33,81 @@ public class SSRFCandidate {
     private final String url;
     private final DetectionType detectionType;
     private final String paramName;  // optional: which param triggered detection
+    /** Value that triggered detection; used for deduplication (cookie/header especially). */
+    private final String matchValue;
     private final IHttpRequestResponse messageInfo;
     private final int highlightStart;
     private final int highlightEnd;
 
     public SSRFCandidate(String method, String url, DetectionType detectionType,
                          String paramName, IHttpRequestResponse messageInfo,
-                         int highlightStart, int highlightEnd) {
+                         int highlightStart, int highlightEnd, String matchValue) {
         this.method = method;
         this.url = url;
         this.detectionType = detectionType;
         this.paramName = paramName != null ? paramName : "";
+        this.matchValue = matchValue != null ? matchValue : "";
         this.messageInfo = messageInfo;
         this.highlightStart = highlightStart;
         this.highlightEnd = highlightEnd;
+    }
+
+    public String getMatchValue() {
+        return matchValue;
+    }
+
+    /**
+     * Origin + path only (no query, no fragment) so the same SSRF URL param on one endpoint
+     * is not duplicated when unrelated query keys differ.
+     */
+    private static String urlParamLocationKey(String fullUrl) {
+        try {
+            URL u = new URL(fullUrl);
+            String path = u.getPath();
+            if (path == null) {
+                path = "";
+            }
+            String auth = u.getAuthority();
+            if (auth == null) {
+                auth = "";
+            }
+            return u.getProtocol() + "://" + auth + path;
+        } catch (Exception e) {
+            int q = fullUrl.indexOf('?');
+            int h = fullUrl.indexOf('#');
+            int end = fullUrl.length();
+            if (q >= 0) {
+                end = Math.min(end, q);
+            }
+            if (h >= 0) {
+                end = Math.min(end, h);
+            }
+            return fullUrl.substring(0, end);
+        }
+    }
+
+    /**
+     * Key for de-duplicating rows in the Analysis table.
+     * Cookies and headers collapse across requests when name + value match.
+     * URL params: same method, path (query ignored), param name, and value → one row.
+     * Body params: still keyed by full request URL including query.
+     */
+    public String dedupeKey() {
+        String norm = matchValue.trim().toLowerCase(Locale.ROOT);
+        switch (detectionType) {
+            case COOKIE:
+                return "c:" + paramName.toLowerCase(Locale.ROOT) + ":" + norm;
+            case HEADER:
+                return "h:" + paramName.toLowerCase(Locale.ROOT) + ":" + norm;
+            case URL_PARAM:
+                return "u:" + method + ":" + urlParamLocationKey(url) + ":"
+                        + paramName.toLowerCase(Locale.ROOT) + ":" + norm;
+            case BODY_PARAM:
+                return "b:" + method + ":" + url + ":" + paramName.toLowerCase(Locale.ROOT) + ":" + norm;
+            case BODY_SCHEME:
+                return "r:" + method + ":" + url + ":" + norm;
+        }
+        throw new AssertionError(detectionType);
     }
 
     public String getMethod() {
@@ -79,3 +146,4 @@ public class SSRFCandidate {
         return highlightEnd;
     }
 }
+
