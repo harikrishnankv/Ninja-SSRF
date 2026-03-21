@@ -1,6 +1,8 @@
 package ninja.ssrf;
 
+import burp.IExtensionHelpers;
 import burp.IHttpRequestResponse;
+import burp.IRequestInfo;
 
 import java.net.URL;
 import java.util.Locale;
@@ -19,7 +21,9 @@ public class SSRFCandidate {
         BODY_PARAM("Body param"),
         COOKIE("Cookie"),
         HEADER("Header"),
-        BODY_SCHEME("Body (raw)");
+        BODY_SCHEME("Body (raw)"),
+        /** From Repeater, Proxy history, etc. — not from automated SSRF scan. */
+        MANUAL("Manual (queue)");
 
         private final String label;
 
@@ -137,8 +141,29 @@ public class SSRFCandidate {
                 return "b:" + method + ":" + url + ":" + paramName.toLowerCase(Locale.ROOT) + ":" + norm;
             case BODY_SCHEME:
                 return "r:" + method + ":" + url + ":" + norm;
+            case MANUAL:
+                return "m:" + insertionOrder;
         }
         throw new AssertionError(detectionType);
+    }
+
+    /**
+     * Build a candidate from any Burp message (Repeater, history, site map) for the attack queue / param selector.
+     * Uses {@code MANUAL} detection type so each row keeps a unique key even when URL matches another request.
+     */
+    public static SSRFCandidate fromManualMessage(IHttpRequestResponse message, IExtensionHelpers helpers) {
+        if (message == null || helpers == null) {
+            return null;
+        }
+        byte[] req = message.getRequest();
+        if (req == null || req.length == 0) {
+            return null;
+        }
+        IRequestInfo ri = helpers.analyzeRequest(message.getHttpService(), req);
+        String method = ri.getMethod() != null ? ri.getMethod() : "GET";
+        URL u = ri.getUrl();
+        String urlStr = u != null ? u.toString() : "";
+        return new SSRFCandidate(method, urlStr, DetectionType.MANUAL, "", message, -1, -1, "");
     }
 
     public String getMethod() {

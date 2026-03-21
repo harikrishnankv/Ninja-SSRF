@@ -87,15 +87,28 @@ public final class SortableTableHelper {
 
     /**
      * Renders column as 1-based position in the current (sorted) view.
+     * <p>
+     * The model cell often holds a sort key (e.g. {@link Long}); {@link DefaultTableCellRenderer} calls
+     * {@link #setValue} during/after layout, which would overwrite the label with that key. We ignore the
+     * model value so the displayed number always tracks the view row after any sort.
      */
     public static DefaultTableCellRenderer newViewRowNumberRenderer() {
         return new DefaultTableCellRenderer() {
             @Override
             public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected,
                                                            boolean hasFocus, int row, int column) {
-                super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
-                setText(row >= 0 ? String.valueOf(row + 1) : "");
+                super.getTableCellRendererComponent(table, "", isSelected, hasFocus, row, column);
+                if (row >= 0 && table != null && row < table.getRowCount()) {
+                    setText(Integer.toString(row + 1));
+                } else {
+                    setText("");
+                }
                 return this;
+            }
+
+            @Override
+            protected void setValue(Object val) {
+                // Do not paint sort-key / id from the model; position is set in getTableCellRendererComponent.
             }
         };
     }

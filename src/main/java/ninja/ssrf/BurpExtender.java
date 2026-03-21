@@ -2,11 +2,11 @@ package ninja.ssrf;
 
 import burp.IBurpExtender;
 import burp.IBurpExtenderCallbacks;
-
 /**
  * Entry point for Ninja SSRF Burp extension.
- * Uses Proxy HTTP history; no per-request listener.
- * Auto Exploit SSRF is available via right-click on a request in the Ninja SSRF Analysis table.
+ * Typical flow: pull in-scope items on the Analysis tab, then use the context menu to open attacks (Param selector).
+ * Extensions → Ninja SSRF lists each attack; Param selector shows the matching module after parameters are chosen.
+ * Auto Exploit SSRF: right-click a row in the Analysis table.
  */
 public class BurpExtender implements IBurpExtender {
 
@@ -17,6 +17,9 @@ public class BurpExtender implements IBurpExtender {
         NinjaSSRFTab tab = new NinjaSSRFTab(callbacks);
         callbacks.addSuiteTab(tab);
 
-        callbacks.printOutput("Ninja SSRF loaded. Use the Ninja SSRF tab to review detected endpoints. Right-click a request and choose 'Auto Exploit SSRF' to run the exploiter.");
+        callbacks.registerContextMenuFactory(invocation -> tab.buildContextMenuItems(invocation));
+
+        callbacks.printOutput("Ninja SSRF: Analysis tab — Pull new in-scope items, then attack from the table context menu. "
+                + "Extensions → Ninja SSRF lists each attack; Param selector opens with only that module after you add parameters.");
     }
 }

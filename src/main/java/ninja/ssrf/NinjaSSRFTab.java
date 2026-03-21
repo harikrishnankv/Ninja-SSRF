@@ -1,6 +1,8 @@
 package ninja.ssrf;
 
 import burp.IBurpExtenderCallbacks;
+import burp.IContextMenuFactory;
+import burp.IContextMenuInvocation;
 import burp.IExtensionHelpers;
 import burp.IHttpRequestResponse;
 import burp.ITab;
@@ -20,6 +22,8 @@ import javax.swing.text.Highlighter;
 import java.awt.*;
 import ninja.ssrf.exploit.SSRFExploiterTab;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -27,8 +31,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Ninja SSRF main tab.
- * - Analysis sub-tab: list of detected SSRF candidates with request/response.
- * - Attacks sub-tab: created lazily when user chooses "Attack All" from context menu.
+ * - Analysis sub-tab: pull in-scope proxy history, list SSRF candidates, context menu to open attacks (Param selector).
+ * - Attacks sub-tab: created lazily when user runs an attack or Extensions → Ninja SSRF → Attack selection.
  */
 public class NinjaSSRFTab extends JPanel implements ITab {
 
@@ -38,6 +42,11 @@ public class NinjaSSRFTab extends JPanel implements ITab {
     private static final Color HEADER_COLOR = new Color(240, 230, 255);
     private static final int BATCH_SIZE = 50;
     private static final int BATCH_DELAY_MS = 120;
+
+    /** Extension submenu: which attack workspace to open after param selection. */
+    private enum ExtensionAttackKind {
+        ALL, INTERNAL_PORTS, DOS_HEAVY, FILE_METADATA, OPEN_REDIRECT, AUTO_EXPLOIT
+    }
 
     private final IBurpExtenderCallbacks callbacks;
     private final IExtensionHelpers helpers;
@@ -97,13 +106,28 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             if (!e.getValueIsAdjusting()) onRowSelected();
         });
         table.getColumnModel().getColumn(3).setCellRenderer(new DetectionTypeRenderer());
+        // "#" column sorts by insertion sequence (newest first by default); cells still show 1..n by view row.
         TableRowSorter<TableModel> analysisSorter = SortableTableHelper.install(table, 0, SortOrder.DESCENDING);
+        Comparator<Object> strCmp = (a, b) -> {
+            String sa = a == null ? "" : a.toString();
+            String sb = b == null ? "" : b.toString();
+            return sa.compareToIgnoreCase(sb);
+        };
+        SortableTableHelper.setComparator(analysisSorter, 1, strCmp);
+        SortableTableHelper.setComparator(analysisSorter, 2, strCmp);
+        SortableTableHelper.setComparator(analysisSorter, 4, strCmp);
         SortableTableHelper.setComparator(analysisSorter, 3, (a, b) -> {
-            String la = ((SSRFCandidate.DetectionType) a).getLabel();
-            String lb = ((SSRFCandidate.DetectionType) b).getLabel();
+            String la = a instanceof SSRFCandidate.DetectionType
+                    ? ((SSRFCandidate.DetectionType) a).getLabel() : "";
+            String lb = b instanceof SSRFCandidate.DetectionType
+                    ? ((SSRFCandidate.DetectionType) b).getLabel() : "";
             return la.compareToIgnoreCase(lb);
         });
         table.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
+        analysisSorter.addRowSorterListener(e -> SwingUtilities.invokeLater(() -> {
+            table.revalidate();
+            table.repaint();
+        }));
 
         JPopupMenu menu = new JPopupMenu();
         JMenuItem attackAll = new JMenuItem("Attack All");
@@ -188,6 +212,7 @@ public class NinjaSSRFTab extends JPanel implements ITab {
         menu.add(fileRead);
 
         JMenuItem openRedirect = new JMenuItem("Open redirect scan");
+        openRedirect.setToolTipText("Attacks tab → select parameters → Open redirect configuration…");
         openRedirect.addActionListener(e -> {
             int[] rows = table.getSelectedRows();
             if (rows == null || rows.length == 0) {
@@ -204,7 +229,7 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             openAttackTab(selected);
             if (attackPanel != null) {
                 attackPanel.setActiveAttackModeOpenRedirect();
-                openOpenRedirectConfigForCurrentTarget();
+                // Param selector first; user opens "Open redirect configuration" when ready.
             }
         });
         menu.add(openRedirect);
@@ -294,12 +319,22 @@ public class NinjaSSRFTab extends JPanel implements ITab {
 
     /**
      * Lazily create and show the Attacks sub-tab, and load the selected candidates into it.
+     * Analysis-driven opens use the default: attack config buttons visible immediately.
      */
     private void openAttackTab(java.util.List<SSRFCandidate> selected) {
+        openAttackTab(selected, false);
+    }
+
+    /**
+     * @param hideAttackToolbarUntilParams when {@code true} (Extensions menu), hide attack config buttons
+     *                                       until at least one parameter is under "Parameters to attack".
+     */
+    private void openAttackTab(java.util.List<SSRFCandidate> selected, boolean hideAttackToolbarUntilParams) {
         if (attackPanel == null) {
             attackPanel = new NinjaSSRFAttackTab(callbacks);
             addClosableSubTab("Param selector", attackPanel, SubTabType.ATTACK);
         }
+        attackPanel.setHideAttackToolbarUntilParamsAdded(hideAttackToolbarUntilParams);
         attackPanel.openAttackFor(selected);
         tabbedPane.setSelectedComponent(attackPanel);
     }
@@ -716,8 +751,10 @@ public class NinjaSSRFTab extends JPanel implements ITab {
     private void addClosableSubTab(String title, JComponent component, SubTabType type) {
         tabbedPane.addTab(title, component);
         int index = tabbedPane.indexOfComponent(component);
-        if (index <= 0) {
-            // Never make the Analysis tab closable
+        if (index < 0) {
+            return;
+        }
+        if (component == analysisPanel) {
             return;
         }
 
@@ -758,6 +795,9 @@ public class NinjaSSRFTab extends JPanel implements ITab {
     }
 
     private static class CandidatesTableModel extends AbstractTableModel {
+        /**
+         * # column model value is {@link SSRFCandidate#getInsertionOrder()} for sorting; UI shows view row 1..n.
+         */
         private static final String[] COLUMNS = { "#", "Method", "URL", "Detection", "Param" };
         private final List<SSRFCandidate> list;
 
@@ -784,12 +824,34 @@ public class NinjaSSRFTab extends JPanel implements ITab {
         public Object getValueAt(int row, int col) {
             SSRFCandidate c = list.get(row);
             switch (col) {
-                case 0: return c.getInsertionOrder();
-                case 1: return c.getMethod();
-                case 2: return c.getUrl();
-                case 3: return c.getDetectionType();
-                case 4: return c.getParamName();
-                default: return "";
+                case 0:
+                    return c.getInsertionOrder();
+                case 1:
+                    return c.getMethod();
+                case 2:
+                    return c.getUrl();
+                case 3:
+                    return c.getDetectionType();
+                case 4:
+                    return c.getParamName();
+                default:
+                    return "";
+            }
+        }
+
+        @Override
+        public Class<?> getColumnClass(int column) {
+            switch (column) {
+                case 0:
+                    return Long.class;
+                case 1:
+                case 2:
+                case 4:
+                    return String.class;
+                case 3:
+                    return SSRFCandidate.DetectionType.class;
+                default:
+                    return Object.class;
             }
         }
     }
@@ -814,6 +876,9 @@ public class NinjaSSRFTab extends JPanel implements ITab {
                         case HEADER:
                             bg = HEADER_COLOR;
                             break;
+                        case MANUAL:
+                            bg = new Color(236, 236, 242);
+                            break;
                         case BODY_PARAM:
                         case BODY_SCHEME:
                         default:
@@ -825,5 +890,139 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             }
             return c;
         }
+    }
+
+    /**
+     * Context menu entries for Repeater, Proxy history, etc. (registered from {@link BurpExtender}).
+     */
+    public List<JMenuItem> buildContextMenuItems(IContextMenuInvocation invocation) {
+        IHttpRequestResponse[] messages = invocation.getSelectedMessages();
+        if (messages == null || messages.length == 0) {
+            return null;
+        }
+        boolean single = messages.length == 1;
+        JMenu ninjaMenu = new JMenu("Ninja SSRF");
+
+        JMenuItem attackAll = new JMenuItem("Attack All");
+        attackAll.setToolTipText("Param selector: after you add parameters, all attack modules appear.");
+        attackAll.addActionListener(e -> openFromExtensionMenu(messages, ExtensionAttackKind.ALL));
+        ninjaMenu.add(attackAll);
+
+        JMenuItem internalXspa = new JMenuItem("Internal Port enumeration / XSPA");
+        internalXspa.setToolTipText("Single request only. After parameters are chosen, only this module is shown.");
+        internalXspa.setEnabled(single);
+        internalXspa.addActionListener(e -> openFromExtensionMenu(messages, ExtensionAttackKind.INTERNAL_PORTS));
+        ninjaMenu.add(internalXspa);
+
+        JMenuItem dosHeavy = new JMenuItem("DoS via heavy file");
+        dosHeavy.setToolTipText("Single request only. After parameters are chosen, only this module is shown.");
+        dosHeavy.setEnabled(single);
+        dosHeavy.addActionListener(e -> openFromExtensionMenu(messages, ExtensionAttackKind.DOS_HEAVY));
+        ninjaMenu.add(dosHeavy);
+
+        JMenuItem fileRead = new JMenuItem("Internal file / metadata read");
+        fileRead.setToolTipText("Single request only. After parameters are chosen, only this module is shown.");
+        fileRead.setEnabled(single);
+        fileRead.addActionListener(e -> openFromExtensionMenu(messages, ExtensionAttackKind.FILE_METADATA));
+        ninjaMenu.add(fileRead);
+
+        JMenuItem openRedirect = new JMenuItem("Open redirect scan");
+        openRedirect.setToolTipText("Param selector → add parameters → open redirect configuration.");
+        openRedirect.addActionListener(e -> openFromExtensionMenu(messages, ExtensionAttackKind.OPEN_REDIRECT));
+        ninjaMenu.add(openRedirect);
+
+        JMenuItem autoExploit = new JMenuItem("Auto Exploit SSRF");
+        autoExploit.setToolTipText("Single request: open SSRF Exploiter (no param selector).");
+        autoExploit.setEnabled(single);
+        autoExploit.addActionListener(e -> openFromExtensionMenu(messages, ExtensionAttackKind.AUTO_EXPLOIT));
+        ninjaMenu.add(autoExploit);
+
+        List<JMenuItem> items = new ArrayList<>(1);
+        items.add(ninjaMenu);
+        return items;
+    }
+
+    private void openFromExtensionMenu(IHttpRequestResponse[] messages, ExtensionAttackKind kind) {
+        if (kind == ExtensionAttackKind.AUTO_EXPLOIT) {
+            if (messages == null || messages.length != 1 || messages[0] == null) {
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this,
+                        "Select exactly one HTTP message for Auto Exploit SSRF.",
+                        "Ninja SSRF",
+                        JOptionPane.INFORMATION_MESSAGE));
+                return;
+            }
+            try {
+                IHttpRequestResponse persisted = callbacks.saveBuffersToTempFiles(messages[0]);
+                SwingUtilities.invokeLater(() -> openExploiterTab(persisted));
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this,
+                        "Could not load request: " + ex.getMessage(),
+                        "Ninja SSRF",
+                        JOptionPane.WARNING_MESSAGE));
+            }
+            return;
+        }
+        if (kind == ExtensionAttackKind.INTERNAL_PORTS
+                || kind == ExtensionAttackKind.DOS_HEAVY
+                || kind == ExtensionAttackKind.FILE_METADATA) {
+            if (messages == null || messages.length != 1) {
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this,
+                        "Select exactly one HTTP message for this attack type.",
+                        "Ninja SSRF",
+                        JOptionPane.INFORMATION_MESSAGE));
+                return;
+            }
+        }
+
+        List<SSRFCandidate> sel = new ArrayList<>();
+        for (IHttpRequestResponse raw : messages) {
+            if (raw == null) {
+                continue;
+            }
+            try {
+                IHttpRequestResponse persisted = callbacks.saveBuffersToTempFiles(raw);
+                SSRFCandidate c = SSRFCandidate.fromManualMessage(persisted, helpers);
+                if (c != null) {
+                    sel.add(c);
+                }
+            } catch (Exception ignored) {
+                // skip broken message
+            }
+        }
+        if (sel.isEmpty()) {
+            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this,
+                    "No valid HTTP request in selection.",
+                    "Ninja SSRF",
+                    JOptionPane.INFORMATION_MESSAGE));
+            return;
+        }
+        List<SSRFCandidate> selCopy = new ArrayList<>(sel);
+        ExtensionAttackKind kindCopy = kind;
+        SwingUtilities.invokeLater(() -> {
+            openAttackTab(selCopy, true);
+            if (attackPanel == null) {
+                return;
+            }
+            switch (kindCopy) {
+                case ALL:
+                    attackPanel.setActiveAttackModeAll();
+                    break;
+                case INTERNAL_PORTS:
+                    attackPanel.setActiveAttackModeInternalPorts();
+                    break;
+                case DOS_HEAVY:
+                    attackPanel.setActiveAttackModeDosHeavy();
+                    break;
+                case FILE_METADATA:
+                    attackPanel.setActiveAttackModeFileMetadata();
+                    break;
+                case OPEN_REDIRECT:
+                    attackPanel.setActiveAttackModeOpenRedirect();
+                    break;
+                default:
+                    attackPanel.setActiveAttackModeAll();
+                    break;
+            }
+        });
     }
 }
