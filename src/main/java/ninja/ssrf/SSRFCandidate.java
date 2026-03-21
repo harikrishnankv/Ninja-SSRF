@@ -87,8 +87,26 @@ public class SSRFCandidate {
     }
 
     /**
+     * Referer-only: one Analysis row per referer origin (scheme + host[:port]), ignoring path/query.
+     */
+    private static String refererOriginDedupeKey(String refererValue) {
+        String trimmed = refererValue.trim();
+        try {
+            URL u = new URL(trimmed);
+            String auth = u.getAuthority();
+            if (auth == null) {
+                auth = "";
+            }
+            return u.getProtocol().toLowerCase(Locale.ROOT) + "://" + auth.toLowerCase(Locale.ROOT);
+        } catch (Exception e) {
+            return trimmed.toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /**
      * Key for de-duplicating rows in the Analysis table.
      * Cookies and headers collapse across requests when name + value match.
+     * Referer: collapses to one row per referer host origin (not full URL).
      * URL params: same method, path (query ignored), param name, and value → one row.
      * Body params: still keyed by full request URL including query.
      */
@@ -98,6 +116,9 @@ public class SSRFCandidate {
             case COOKIE:
                 return "c:" + paramName.toLowerCase(Locale.ROOT) + ":" + norm;
             case HEADER:
+                if ("referer".equals(paramName.toLowerCase(Locale.ROOT))) {
+                    return "h:referer:" + refererOriginDedupeKey(matchValue);
+                }
                 return "h:" + paramName.toLowerCase(Locale.ROOT) + ":" + norm;
             case URL_PARAM:
                 return "u:" + method + ":" + urlParamLocationKey(url) + ":"
