@@ -70,13 +70,15 @@ public class NinjaSSRFTab extends JPanel implements ITab {
     private JComponent internalConfigPanel;  // lazily created Internal/XSPA tab
     private JComponent dosConfigPanel;       // lazily created DoS/Heavy-file tab
     private JComponent fileConfigPanel;      // lazily created Internal file/metadata tab
+    private JComponent openRedirectConfigPanel;
 
     private enum SubTabType {
         ATTACK,
         EXPLOITER,
         INTERNAL_CONFIG,
         DOS_CONFIG,
-        FILE_CONFIG
+        FILE_CONFIG,
+        REDIRECT_CONFIG
     }
 
     public NinjaSSRFTab(IBurpExtenderCallbacks callbacks) {
@@ -184,6 +186,28 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             }
         });
         menu.add(fileRead);
+
+        JMenuItem openRedirect = new JMenuItem("Open redirect scan");
+        openRedirect.addActionListener(e -> {
+            int[] rows = table.getSelectedRows();
+            if (rows == null || rows.length == 0) {
+                int r = table.getSelectedRow();
+                if (r >= 0) rows = new int[]{r};
+            }
+            if (rows == null || rows.length == 0) return;
+            int row = rows[0];
+            int mr = SortableTableHelper.viewToModel(table, row);
+            if (mr < 0 || mr >= candidates.size()) return;
+            SSRFCandidate c = candidates.get(mr);
+            java.util.List<SSRFCandidate> selected = new java.util.ArrayList<>();
+            selected.add(c);
+            openAttackTab(selected);
+            if (attackPanel != null) {
+                attackPanel.setActiveAttackModeOpenRedirect();
+                openOpenRedirectConfigForCurrentTarget();
+            }
+        });
+        menu.add(openRedirect);
 
         JMenuItem autoExploit = new JMenuItem("Auto Exploit SSRF");
         autoExploit.addActionListener(e -> {
@@ -322,6 +346,10 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             tabbedPane.remove(fileConfigPanel);
             fileConfigPanel = null;
         }
+        if (openRedirectConfigPanel != null) {
+            tabbedPane.remove(openRedirectConfigPanel);
+            openRedirectConfigPanel = null;
+        }
         // Let the attack panel release heavy state and dialogs
         attackPanel.disposeAllAttackState();
         tabbedPane.remove(attackPanel);
@@ -436,6 +464,37 @@ public class NinjaSSRFTab extends JPanel implements ITab {
         attackPanel.showFileConfigForCurrentTarget();
         if (fileConfigPanel != null) {
             tabbedPane.setSelectedComponent(fileConfigPanel);
+        }
+    }
+
+    public void closeOpenRedirectConfigTab() {
+        if (openRedirectConfigPanel != null) {
+            tabbedPane.remove(openRedirectConfigPanel);
+            openRedirectConfigPanel = null;
+        }
+        if (attackPanel != null) {
+            attackPanel.onOpenRedirectConfigClosed();
+        }
+    }
+
+    private void ensureOpenRedirectConfigTab() {
+        if (attackPanel == null) {
+            return;
+        }
+        if (openRedirectConfigPanel == null) {
+            openRedirectConfigPanel = attackPanel.getOpenRedirectConfigPanel();
+            addClosableSubTab("Open redirect", openRedirectConfigPanel, SubTabType.REDIRECT_CONFIG);
+        }
+    }
+
+    public void openOpenRedirectConfigForCurrentTarget() {
+        if (attackPanel == null) {
+            return;
+        }
+        ensureOpenRedirectConfigTab();
+        attackPanel.showOpenRedirectConfigForCurrentTarget();
+        if (openRedirectConfigPanel != null) {
+            tabbedPane.setSelectedComponent(openRedirectConfigPanel);
         }
     }
 
@@ -685,6 +744,9 @@ public class NinjaSSRFTab extends JPanel implements ITab {
                     break;
                 case FILE_CONFIG:
                     closeFileConfigTab();
+                    break;
+                case REDIRECT_CONFIG:
+                    closeOpenRedirectConfigTab();
                     break;
                 default:
                     break;

@@ -7,6 +7,8 @@ import burp.ITab;
 import burp.IParameter;
 import burp.IRequestInfo;
 
+import ninja.ssrf.redirect.OpenRedirectDetector;
+import ninja.ssrf.redirect.OpenRedirectPayloads;
 import ninja.ssrf.ui.SortKeys;
 import ninja.ssrf.ui.SortableTableHelper;
 
@@ -22,6 +24,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -116,15 +120,33 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private JTextArea fileAttackResponseArea;
     private volatile boolean fileStopRequested = false;
     private ExecutorService fileExecutor;
+    // Open redirect configuration / attack
+    private JDialog openRedirectConfigDialog;
+    private JLabel openRedirectTargetLabel;
+    private JTextField openRedirectCanaryField;
+    private JTextField openRedirectPayloadHostField;
+    private JCheckBox openRedirectExtraVariantsCheck;
+    private JComboBox<String> openRedirectBypassCombo;
+    private JSpinner openRedirectThreadsSpinner;
+    private JSpinner openRedirectMaxRequestsSpinner;
+    private JDialog openRedirectAttackDialog;
+    private JLabel openRedirectAttackHeaderLabel;
+    private RedirAttackTableModel openRedirectTableModel;
+    private JTable openRedirectTable;
+    private JTextArea openRedirectRequestArea;
+    private JTextArea openRedirectResponseArea;
+    private volatile boolean openRedirectStopRequested;
+    private ExecutorService openRedirectExecutor;
     // Which attack type is currently active in the Attacks tab toolbar
     private AttackMode activeAttackMode = AttackMode.ALL;
     private enum AttackMode {
-        ALL, INTERNAL_PORTS, DOS_HEAVY, FILE_METADATA
+        ALL, INTERNAL_PORTS, DOS_HEAVY, FILE_METADATA, OPEN_REDIRECT
     }
     // Toolbar config buttons (bottom of Attacks tab)
     private JButton internalConfigButton;
     private JButton dosConfigButton;
     private JButton fileConfigButton;
+    private JButton openRedirectConfigButton;
     private JTextField portStartField;
     private JTextField portEndField;
     private JComboBox<String> ninjaBypassesCombo;
@@ -298,6 +320,14 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         bottom.add(internalConfigButton);
         bottom.add(dosConfigButton);
         bottom.add(fileConfigButton);
+        openRedirectConfigButton = new JButton("Open redirect configuration");
+        openRedirectConfigButton.addActionListener(e -> {
+            java.awt.Component parent = SwingUtilities.getAncestorOfClass(NinjaSSRFTab.class, this);
+            if (parent instanceof NinjaSSRFTab) {
+                ((NinjaSSRFTab) parent).openOpenRedirectConfigForCurrentTarget();
+            }
+        });
+        bottom.add(openRedirectConfigButton);
         updateAttackToolbarVisibility();
         add(bottom, BorderLayout.SOUTH);
     }
@@ -317,13 +347,19 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         updateAttackToolbarVisibility();
     }
 
+    public void setActiveAttackModeOpenRedirect() {
+        this.activeAttackMode = AttackMode.OPEN_REDIRECT;
+        updateAttackToolbarVisibility();
+    }
+
     public void setActiveAttackModeAll() {
         this.activeAttackMode = AttackMode.ALL;
         updateAttackToolbarVisibility();
     }
 
     private void updateAttackToolbarVisibility() {
-        if (internalConfigButton == null || dosConfigButton == null || fileConfigButton == null) {
+        if (internalConfigButton == null || dosConfigButton == null || fileConfigButton == null
+                || openRedirectConfigButton == null) {
             return;
         }
         switch (activeAttackMode) {
@@ -331,22 +367,32 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 internalConfigButton.setVisible(true);
                 dosConfigButton.setVisible(false);
                 fileConfigButton.setVisible(false);
+                openRedirectConfigButton.setVisible(false);
                 break;
             case DOS_HEAVY:
                 internalConfigButton.setVisible(false);
                 dosConfigButton.setVisible(true);
                 fileConfigButton.setVisible(false);
+                openRedirectConfigButton.setVisible(false);
                 break;
             case FILE_METADATA:
                 internalConfigButton.setVisible(false);
                 dosConfigButton.setVisible(false);
                 fileConfigButton.setVisible(true);
+                openRedirectConfigButton.setVisible(false);
+                break;
+            case OPEN_REDIRECT:
+                internalConfigButton.setVisible(false);
+                dosConfigButton.setVisible(false);
+                fileConfigButton.setVisible(false);
+                openRedirectConfigButton.setVisible(true);
                 break;
             case ALL:
             default:
                 internalConfigButton.setVisible(true);
                 dosConfigButton.setVisible(true);
                 fileConfigButton.setVisible(true);
+                openRedirectConfigButton.setVisible(true);
                 break;
         }
     }
@@ -1469,6 +1515,143 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         return (JComponent) fileConfigDialog.getContentPane();
     }
 
+    public JComponent getOpenRedirectConfigPanel() {
+        ensureOpenRedirectConfigDialog();
+        return (JComponent) openRedirectConfigDialog.getContentPane();
+    }
+
+    /**
+     * Prepare Open redirect configuration for the currently selected attack target.
+     */
+    public void showOpenRedirectConfigForCurrentTarget() {
+        int idx = targetCombo.getSelectedIndex();
+        if (idx < 0 || idx >= targets.size()) {
+            return;
+        }
+        SSRFCandidate c = targets.get(idx);
+        ensureOpenRedirectConfigDialog();
+        String label = "#" + targetIndices[idx] + " [" + c.getMethod() + "] " + c.getUrl();
+        openRedirectTargetLabel.setText(label);
+    }
+
+    private void ensureOpenRedirectConfigDialog() {
+        if (openRedirectConfigDialog != null) {
+            return;
+        }
+        java.awt.Window owner = SwingUtilities.getWindowAncestor(this);
+        openRedirectConfigDialog = new JDialog(owner, "Open redirect scan configuration", Dialog.ModalityType.MODELESS);
+
+        JPanel root = new JPanel(new BorderLayout(10, 10));
+        root.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        openRedirectConfigDialog.setContentPane(root);
+
+        openRedirectTargetLabel = new JLabel();
+        openRedirectTargetLabel.setFont(openRedirectTargetLabel.getFont().deriveFont(Font.BOLD));
+        JPanel header = new JPanel(new BorderLayout(5, 5));
+        header.add(openRedirectTargetLabel, BorderLayout.CENTER);
+        JButton closeCfg = new JButton("Close");
+        closeCfg.addActionListener(e -> {
+            java.awt.Component p = SwingUtilities.getAncestorOfClass(NinjaSSRFTab.class, this);
+            if (p instanceof NinjaSSRFTab) {
+                ((NinjaSSRFTab) p).closeOpenRedirectConfigTab();
+            }
+        });
+        header.add(closeCfg, BorderLayout.EAST);
+        root.add(header, BorderLayout.NORTH);
+
+        JPanel form = new JPanel(new GridBagLayout());
+        form.setBorder(BorderFactory.createTitledBorder("Detection & payloads"));
+        GridBagConstraints gc = new GridBagConstraints();
+        gc.insets = new Insets(4, 4, 4, 4);
+        gc.anchor = GridBagConstraints.WEST;
+        gc.gridx = 0;
+        gc.gridy = 0;
+
+        form.add(new JLabel("Canary domain (match in Location / Refresh / body):"), gc);
+        gc.gridx = 1;
+        gc.fill = GridBagConstraints.HORIZONTAL;
+        gc.weightx = 1;
+        openRedirectCanaryField = new JTextField("evil.com", 24);
+        openRedirectCanaryField.setToolTipText("Domain or URL to search for in responses (e.g. hari.com).");
+        form.add(openRedirectCanaryField, gc);
+
+        gc.gridy++;
+        gc.gridx = 0;
+        gc.fill = GridBagConstraints.NONE;
+        gc.weightx = 0;
+        form.add(new JLabel("Payload host (blank = same as canary):"), gc);
+        gc.gridx = 1;
+        gc.fill = GridBagConstraints.HORIZONTAL;
+        gc.weightx = 1;
+        openRedirectPayloadHostField = new JTextField("", 24);
+        openRedirectPayloadHostField.setToolTipText("Host used to build //host, https://host, etc. Leave empty to reuse canary.");
+        form.add(openRedirectPayloadHostField, gc);
+
+        gc.gridy++;
+        gc.gridx = 0;
+        gc.gridwidth = 2;
+        openRedirectExtraVariantsCheck = new JCheckBox("Extra encoding / slash / filter-bypass payload variants (recommended)", true);
+        form.add(openRedirectExtraVariantsCheck, gc);
+
+        gc.gridy++;
+        gc.gridwidth = 1;
+        gc.gridx = 0;
+        form.add(new JLabel("Per-payload bypass mode:"), gc);
+        gc.gridx = 1;
+        openRedirectBypassCombo = new JComboBox<>(OpenRedirectPayloads.bypassOptions());
+        openRedirectBypassCombo.setSelectedItem(OpenRedirectPayloads.BYPASS_ALL_ROTATE);
+        openRedirectBypassCombo.setToolTipText("Rotating \"All\" tries each technique across requests. None keeps raw generated payloads.");
+        form.add(openRedirectBypassCombo, gc);
+
+        gc.gridy++;
+        gc.gridx = 0;
+        form.add(new JLabel("Threads:"), gc);
+        gc.gridx = 1;
+        openRedirectThreadsSpinner = new JSpinner(new SpinnerNumberModel(12, 1, 100, 1));
+        form.add(openRedirectThreadsSpinner, gc);
+
+        gc.gridy++;
+        gc.gridx = 0;
+        form.add(new JLabel("Max requests (cap):"), gc);
+        gc.gridx = 1;
+        openRedirectMaxRequestsSpinner = new JSpinner(new SpinnerNumberModel(600, 1, 10000, 1));
+        form.add(openRedirectMaxRequestsSpinner, gc);
+
+        gc.gridy++;
+        gc.gridx = 0;
+        gc.gridwidth = 2;
+        JLabel hint = new JLabel("<html><body style='width:420px'>Add parameters in <b>Parameters to attack</b> on the Attacks tab. "
+                + "If empty, the auto-detected parameter from Analysis is used (URL/body/cookie/header).</body></html>");
+        form.add(hint, gc);
+
+        gc.gridy++;
+        JButton startBtn = new JButton("Start open redirect scan");
+        startBtn.addActionListener(e -> startOpenRedirectAttack());
+        form.add(startBtn, gc);
+
+        root.add(form, BorderLayout.CENTER);
+        openRedirectConfigDialog.setPreferredSize(new Dimension(560, 420));
+        openRedirectConfigDialog.pack();
+    }
+
+    public void onOpenRedirectConfigClosed() {
+        openRedirectStopRequested = true;
+        if (openRedirectExecutor != null) {
+            openRedirectExecutor.shutdownNow();
+            openRedirectExecutor = null;
+        }
+        if (openRedirectAttackDialog != null) {
+            openRedirectAttackDialog.setVisible(false);
+            openRedirectAttackDialog.dispose();
+            openRedirectAttackDialog = null;
+        }
+        if (openRedirectConfigDialog != null) {
+            openRedirectConfigDialog.setVisible(false);
+            openRedirectConfigDialog.dispose();
+            openRedirectConfigDialog = null;
+        }
+    }
+
     /**
      * Called when the Internal/XSPA configuration sub-tab is closed from the parent.
      * Stops any running scan and disposes the configuration dialog so memory can be reclaimed.
@@ -2113,6 +2296,23 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             fileConfigDialog.dispose();
             fileConfigDialog = null;
         }
+
+        openRedirectStopRequested = true;
+        if (openRedirectExecutor != null) {
+            openRedirectExecutor.shutdownNow();
+            openRedirectExecutor = null;
+        }
+        if (openRedirectAttackDialog != null) {
+            openRedirectAttackDialog.setVisible(false);
+            openRedirectAttackDialog.dispose();
+            openRedirectAttackDialog = null;
+        }
+        openRedirectAttackHeaderLabel = null;
+        if (openRedirectConfigDialog != null) {
+            openRedirectConfigDialog.setVisible(false);
+            openRedirectConfigDialog.dispose();
+            openRedirectConfigDialog = null;
+        }
     }
 
     /**
@@ -2630,6 +2830,487 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 fileAttackResponseArea.setText("");
             }
             fileAttackResponseArea.setCaretPosition(0);
+        }
+    }
+
+    private static final class OpenRedirectJob {
+        final AttackParam param;
+        final String payload;
+
+        OpenRedirectJob(AttackParam param, String payload) {
+            this.param = param;
+            this.payload = payload;
+        }
+    }
+
+    private List<AttackParam> resolveOpenRedirectParams(SSRFCandidate c) {
+        String key = keyFor(c);
+        List<AttackParam> list = paramsByKey.get(key);
+        if (list != null && !list.isEmpty()) {
+            return new ArrayList<>(list);
+        }
+        int idx = targetCombo.getSelectedIndex();
+        int tnum = (idx >= 0 && targetIndices != null && idx < targetIndices.length) ? targetIndices[idx] : 1;
+        String pname = c.getParamName();
+        if (pname == null || pname.isEmpty() || "(body)".equals(pname)) {
+            return Collections.emptyList();
+        }
+        List<AttackParam> one = new ArrayList<>();
+        one.add(new AttackParam(tnum, pname, detectionTypeToLocationLabel(c.getDetectionType()), "auto", SortKeys.next()));
+        return one;
+    }
+
+    private static String detectionTypeToLocationLabel(SSRFCandidate.DetectionType t) {
+        if (t == null) {
+            return "Body";
+        }
+        switch (t) {
+            case URL_PARAM:
+                return "URL";
+            case COOKIE:
+                return "Cookie";
+            case HEADER:
+                return "Header";
+            case BODY_PARAM:
+            case BODY_SCHEME:
+            default:
+                return "Body";
+        }
+    }
+
+    private IParameter findParameterForAttackParam(byte[] baseReq, IHttpRequestResponse msg, AttackParam ap) {
+        IRequestInfo info = helpers.analyzeRequest(msg.getHttpService(), baseReq);
+        List<IParameter> params = info.getParameters();
+        if (params == null) {
+            return null;
+        }
+        for (IParameter p : params) {
+            if (!ap.name.equals(p.getName())) {
+                continue;
+            }
+            if ("URL".equals(ap.location) && p.getType() == IParameter.PARAM_URL) {
+                return p;
+            }
+            if ("Cookie".equals(ap.location) && p.getType() == IParameter.PARAM_COOKIE) {
+                return p;
+            }
+            if ("Body".equals(ap.location)) {
+                if (p.getType() != IParameter.PARAM_URL && p.getType() != IParameter.PARAM_COOKIE) {
+                    return p;
+                }
+            }
+        }
+        for (IParameter p : params) {
+            if (ap.name.equals(p.getName())) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private byte[] replaceHttpHeaderForOpenRedirect(byte[] baseReq, IHttpRequestResponse msg,
+                                                    AttackParam ap, String newValue) {
+        String headerName;
+        if (ap.name != null && ap.name.indexOf(':') > 0) {
+            headerName = ap.name.substring(0, ap.name.indexOf(':')).trim();
+        } else {
+            headerName = ap.name != null ? ap.name.trim() : "";
+        }
+        if (headerName.isEmpty()) {
+            return null;
+        }
+        IRequestInfo info = helpers.analyzeRequest(msg.getHttpService(), baseReq);
+        List<String> headers = info.getHeaders();
+        String prefix = headerName + ":";
+        String oldLine = null;
+        if (headers != null) {
+            for (int i = 1; i < headers.size(); i++) {
+                String h = headers.get(i);
+                if (h != null && h.regionMatches(true, 0, prefix, 0, prefix.length())) {
+                    oldLine = h;
+                    break;
+                }
+            }
+        }
+        if (oldLine == null) {
+            return null;
+        }
+        String reqText = helpers.bytesToString(baseReq);
+        String newLine = headerName + ": " + newValue;
+        String replaced = reqText.replaceFirst(Pattern.quote(oldLine), Matcher.quoteReplacement(newLine));
+        return helpers.stringToBytes(replaced);
+    }
+
+    private byte[] buildOpenRedirectRequest(byte[] baseReq, IHttpRequestResponse msg, AttackParam ap, String payload) {
+        if ("Header".equals(ap.location)) {
+            return replaceHttpHeaderForOpenRedirect(baseReq, msg, ap, payload);
+        }
+        IParameter orig = findParameterForAttackParam(baseReq, msg, ap);
+        if (orig == null) {
+            return null;
+        }
+        String valueToUse = payload;
+        if (orig.getType() == IParameter.PARAM_URL) {
+            valueToUse = helpers.urlEncode(payload);
+        }
+        IParameter newP = helpers.buildParameter(orig.getName(), valueToUse, orig.getType());
+        return helpers.updateParameter(baseReq, newP);
+    }
+
+    private void startOpenRedirectAttack() {
+        int idx = targetCombo.getSelectedIndex();
+        if (idx < 0 || idx >= targets.size()) {
+            JOptionPane.showMessageDialog(this,
+                    "Select a target first in the Attacks tab.",
+                    "Ninja SSRF", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        SSRFCandidate c = targets.get(idx);
+        IHttpRequestResponse baseMsg = c.getMessageInfo();
+        if (baseMsg == null || baseMsg.getRequest() == null) {
+            JOptionPane.showMessageDialog(this,
+                    "No base request available for this target.",
+                    "Ninja SSRF", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        String canaryRaw = openRedirectCanaryField != null ? openRedirectCanaryField.getText() : "";
+        String canary = OpenRedirectPayloads.normalizeHost(canaryRaw);
+        if (canary.isEmpty()) {
+            canary = canaryRaw != null ? canaryRaw.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        }
+        if (canary.isEmpty()) {
+            JOptionPane.showMessageDialog(openRedirectConfigDialog != null ? openRedirectConfigDialog : this,
+                    "Enter a canary domain to search for in responses (e.g. evil.com).",
+                    "Open redirect", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        String payloadHostField = openRedirectPayloadHostField != null ? openRedirectPayloadHostField.getText().trim() : "";
+        String payloadHost = payloadHostField.isEmpty()
+                ? OpenRedirectPayloads.normalizeHost(canaryRaw)
+                : OpenRedirectPayloads.normalizeHost(payloadHostField);
+        if (payloadHost.isEmpty()) {
+            payloadHost = canary;
+        }
+
+        List<AttackParam> paramSlots = resolveOpenRedirectParams(c);
+        if (paramSlots.isEmpty()) {
+            JOptionPane.showMessageDialog(openRedirectConfigDialog != null ? openRedirectConfigDialog : this,
+                    "No parameters to inject. Add rows under \"Parameters to attack\" or use a candidate with a named parameter.",
+                    "Open redirect", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        boolean extra = openRedirectExtraVariantsCheck == null || openRedirectExtraVariantsCheck.isSelected();
+        List<String> rawPayloads = OpenRedirectPayloads.expand(payloadHost, extra);
+        String bypassMode = openRedirectBypassCombo != null && openRedirectBypassCombo.getSelectedItem() != null
+                ? openRedirectBypassCombo.getSelectedItem().toString()
+                : OpenRedirectPayloads.BYPASS_NONE;
+
+        List<OpenRedirectJob> jobs = new ArrayList<>();
+        int rot = 0;
+        for (AttackParam ap : paramSlots) {
+            for (String raw : rawPayloads) {
+                String p = OpenRedirectPayloads.applyBypass(raw, bypassMode, rot++);
+                jobs.add(new OpenRedirectJob(ap, p));
+            }
+        }
+
+        int maxReq = openRedirectMaxRequestsSpinner != null ? (Integer) openRedirectMaxRequestsSpinner.getValue() : 600;
+        if (jobs.size() > maxReq) {
+            jobs = new ArrayList<>(jobs.subList(0, maxReq));
+        }
+
+        int threads = openRedirectThreadsSpinner != null ? (Integer) openRedirectThreadsSpinner.getValue() : 12;
+
+        openOpenRedirectAttackDialog(c.getMethod(), c.getUrl(), canary, jobs.size(), threads);
+
+        openRedirectStopRequested = false;
+        if (openRedirectExecutor != null) {
+            openRedirectExecutor.shutdownNow();
+        }
+        openRedirectExecutor = Executors.newFixedThreadPool(threads);
+
+        byte[] baseReq = baseMsg.getRequest();
+        java.util.concurrent.atomic.AtomicInteger counter = new java.util.concurrent.atomic.AtomicInteger(0);
+        final List<OpenRedirectJob> jobList = jobs;
+        final String canaryF = canary;
+
+        for (int t = 0; t < threads; t++) {
+            openRedirectExecutor.submit(() -> {
+                while (!openRedirectStopRequested) {
+                    int j = counter.getAndIncrement();
+                    if (j >= jobList.size()) {
+                        break;
+                    }
+                    OpenRedirectJob job = jobList.get(j);
+                    try {
+                        byte[] req = buildOpenRedirectRequest(baseReq, baseMsg, job.param, job.payload);
+                        if (req == null) {
+                            SwingUtilities.invokeLater(() -> {
+                                if (openRedirectRequestArea != null) {
+                                    openRedirectRequestArea.append("Skip: could not inject param " + job.param.name + "\n");
+                                }
+                            });
+                            continue;
+                        }
+                        long startNs = System.nanoTime();
+                        IHttpRequestResponse respMsg = callbacks.makeHttpRequest(baseMsg.getHttpService(), req);
+                        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+                        int statusCode = -1;
+                        int bodyLen = 0;
+                        byte[] respBytes = null;
+                        if (respMsg != null && respMsg.getResponse() != null) {
+                            respBytes = respMsg.getResponse();
+                            try {
+                                burp.IResponseInfo ri = helpers.analyzeResponse(respBytes);
+                                statusCode = ri.getStatusCode();
+                                int bodyOff = ri.getBodyOffset();
+                                bodyLen = respBytes.length - bodyOff;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        OpenRedirectDetector.MatchKind mk = OpenRedirectDetector.detect(canaryF, respBytes, helpers);
+                        final int fj = j + 1;
+                        final int fStatus = statusCode;
+                        final long fElapsed = elapsedMs;
+                        final int fLen = bodyLen;
+                        final String fMatch = OpenRedirectDetector.matchLabel(mk);
+                        final String fParam = job.param.name + " [" + job.param.location + "]";
+                        final String fPayloadShort = job.payload.length() > 80 ? job.payload.substring(0, 77) + "..." : job.payload;
+                        final byte[] fReq = req.clone();
+                        final byte[] fResp = respBytes != null ? respBytes.clone() : null;
+                        SwingUtilities.invokeLater(() -> recordOpenRedirectRow(fj, fParam, fPayloadShort, fMatch, fStatus, fElapsed, fLen, fReq, fResp));
+                    } catch (Exception ex) {
+                        final String msgErr = ex.getMessage();
+                        final int fj = j + 1;
+                        SwingUtilities.invokeLater(() -> {
+                            if (openRedirectRequestArea != null) {
+                                openRedirectRequestArea.append("Error #" + fj + ": " + msgErr + "\n");
+                            }
+                        });
+                    }
+                }
+            });
+        }
+
+        new Thread(() -> {
+            try {
+                openRedirectExecutor.shutdown();
+                openRedirectExecutor.awaitTermination(Long.MAX_VALUE, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+            } finally {
+                openRedirectExecutor = null;
+            }
+        }, "Ninja-SSRF-OpenRedirect-Monitor").start();
+    }
+
+    private void openOpenRedirectAttackDialog(String method, String url, String canary, int totalJobs, int threads) {
+        if (openRedirectAttackDialog == null) {
+            java.awt.Window owner = SwingUtilities.getWindowAncestor(this);
+            openRedirectAttackDialog = new JDialog(owner, "Open redirect scan", Dialog.ModalityType.MODELESS);
+            openRedirectAttackDialog.setLayout(new BorderLayout(5, 5));
+
+            openRedirectAttackHeaderLabel = new JLabel();
+            openRedirectAttackHeaderLabel.setFont(openRedirectAttackHeaderLabel.getFont().deriveFont(Font.BOLD));
+            JPanel header = new JPanel(new BorderLayout(5, 5));
+            header.add(openRedirectAttackHeaderLabel, BorderLayout.CENTER);
+            JButton stopBtn = new JButton("Stop");
+            stopBtn.addActionListener(e -> openRedirectStopRequested = true);
+            JButton closeBtn = new JButton("Close");
+            closeBtn.addActionListener(e -> openRedirectAttackDialog.setVisible(false));
+            JPanel controls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+            controls.add(stopBtn);
+            controls.add(closeBtn);
+            header.add(controls, BorderLayout.EAST);
+            openRedirectAttackDialog.add(header, BorderLayout.NORTH);
+
+            openRedirectTableModel = new RedirAttackTableModel();
+            openRedirectTable = new JTable(openRedirectTableModel);
+            openRedirectTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+            SortableTableHelper.install(openRedirectTable, 0, SortOrder.DESCENDING);
+            openRedirectTable.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
+            JScrollPane tableScroll = new JScrollPane(openRedirectTable);
+            tableScroll.setBorder(BorderFactory.createTitledBorder("Probe results"));
+
+            openRedirectRequestArea = new JTextArea(8, 60);
+            openRedirectRequestArea.setEditable(false);
+            openRedirectRequestArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
+            JScrollPane reqScroll = new JScrollPane(openRedirectRequestArea);
+            reqScroll.setBorder(BorderFactory.createTitledBorder("Request"));
+
+            openRedirectResponseArea = new JTextArea(8, 60);
+            openRedirectResponseArea.setEditable(false);
+            openRedirectResponseArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
+            JScrollPane respScroll = new JScrollPane(openRedirectResponseArea);
+            respScroll.setBorder(BorderFactory.createTitledBorder("Response"));
+
+            JSplitPane detailSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, reqScroll, respScroll);
+            detailSplit.setResizeWeight(0.5);
+            JSplitPane mainSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableScroll, detailSplit);
+            mainSplit.setResizeWeight(0.4);
+            openRedirectAttackDialog.add(mainSplit, BorderLayout.CENTER);
+
+            openRedirectTable.getSelectionModel().addListSelectionListener(e -> {
+                if (!e.getValueIsAdjusting()) {
+                    updateOpenRedirectDetailFromSelection();
+                }
+            });
+            openRedirectAttackDialog.setSize(950, 620);
+            openRedirectAttackDialog.setResizable(true);
+        }
+
+        if (openRedirectTableModel != null) {
+            openRedirectTableModel.clear();
+        }
+        if (openRedirectRequestArea != null) {
+            openRedirectRequestArea.setText("");
+        }
+        if (openRedirectResponseArea != null) {
+            openRedirectResponseArea.setText("");
+        }
+
+        if (openRedirectAttackHeaderLabel != null) {
+            openRedirectAttackHeaderLabel.setText(String.format(
+                    "Open redirect | canary=%s | probes=%d | threads=%d | [%s] %s",
+                    canary, totalJobs, threads, method, url));
+        }
+
+        if (!openRedirectAttackDialog.isVisible()) {
+            openRedirectAttackDialog.setLocationRelativeTo(SwingUtilities.getWindowAncestor(this));
+            openRedirectAttackDialog.setVisible(true);
+        } else {
+            openRedirectAttackDialog.toFront();
+        }
+    }
+
+    private void recordOpenRedirectRow(int index, String paramLabel, String payloadShort, String matchWhere,
+                                       int status, long elapsedMs, int len, byte[] request, byte[] response) {
+        if (openRedirectTableModel == null) {
+            return;
+        }
+        openRedirectTableModel.addRow(new RedirAttackRow(SortKeys.next(), index, paramLabel, payloadShort, matchWhere,
+                status, elapsedMs, len, request, response));
+        if (openRedirectTable != null) {
+            SortableTableHelper.refreshSort(openRedirectTable);
+        }
+    }
+
+    private void updateOpenRedirectDetailFromSelection() {
+        if (openRedirectTable == null || openRedirectTableModel == null) {
+            return;
+        }
+        int viewRow = openRedirectTable.getSelectedRow();
+        if (viewRow < 0) {
+            return;
+        }
+        int modelRow = openRedirectTable.convertRowIndexToModel(viewRow);
+        RedirAttackRow r = openRedirectTableModel.getRow(modelRow);
+        if (r == null) {
+            return;
+        }
+        if (openRedirectRequestArea != null) {
+            openRedirectRequestArea.setText(r.request != null ? helpers.bytesToString(r.request) : "");
+            openRedirectRequestArea.setCaretPosition(0);
+        }
+        if (openRedirectResponseArea != null) {
+            openRedirectResponseArea.setText(r.response != null ? helpers.bytesToString(r.response) : "");
+            openRedirectResponseArea.setCaretPosition(0);
+        }
+    }
+
+    private static class RedirAttackRow {
+        final long sortKey;
+        final int index;
+        final String paramLabel;
+        final String payloadShort;
+        final String matchWhere;
+        final int status;
+        final long elapsedMs;
+        final int len;
+        final byte[] request;
+        final byte[] response;
+
+        RedirAttackRow(long sortKey, int index, String paramLabel, String payloadShort, String matchWhere,
+                       int status, long elapsedMs, int len, byte[] request, byte[] response) {
+            this.sortKey = sortKey;
+            this.index = index;
+            this.paramLabel = paramLabel;
+            this.payloadShort = payloadShort;
+            this.matchWhere = matchWhere;
+            this.status = status;
+            this.elapsedMs = elapsedMs;
+            this.len = len;
+            this.request = request;
+            this.response = response;
+        }
+    }
+
+    private static class RedirAttackTableModel extends AbstractTableModel {
+        private final String[] cols = {"#", "Req", "Param", "Payload", "Match", "Status", "ms", "Len"};
+        private final List<RedirAttackRow> rows = new ArrayList<>();
+
+        void clear() {
+            int n = rows.size();
+            if (n == 0) {
+                return;
+            }
+            rows.clear();
+            fireTableRowsDeleted(0, n - 1);
+        }
+
+        void addRow(RedirAttackRow r) {
+            rows.add(r);
+            int i = rows.size() - 1;
+            fireTableRowsInserted(i, i);
+        }
+
+        RedirAttackRow getRow(int i) {
+            if (i < 0 || i >= rows.size()) {
+                return null;
+            }
+            return rows.get(i);
+        }
+
+        @Override
+        public int getRowCount() {
+            return rows.size();
+        }
+
+        @Override
+        public int getColumnCount() {
+            return cols.length;
+        }
+
+        @Override
+        public String getColumnName(int column) {
+            return cols[column];
+        }
+
+        @Override
+        public Object getValueAt(int rowIndex, int columnIndex) {
+            RedirAttackRow r = rows.get(rowIndex);
+            switch (columnIndex) {
+                case 0:
+                    return r.sortKey;
+                case 1:
+                    return r.index;
+                case 2:
+                    return r.paramLabel;
+                case 3:
+                    return r.payloadShort;
+                case 4:
+                    return r.matchWhere;
+                case 5:
+                    return r.status;
+                case 6:
+                    return r.elapsedMs;
+                case 7:
+                    return r.len;
+                default:
+                    return "";
+            }
         }
     }
 
