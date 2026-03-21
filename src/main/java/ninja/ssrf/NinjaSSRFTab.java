@@ -6,9 +6,14 @@ import burp.IHttpRequestResponse;
 import burp.ITab;
 import burp.IRequestInfo;
 
+import ninja.ssrf.ui.SortableTableHelper;
+
 import javax.swing.*;
+import javax.swing.SortOrder;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.table.TableRowSorter;
+import javax.swing.table.TableModel;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.DefaultHighlighter;
 import javax.swing.text.Highlighter;
@@ -90,6 +95,13 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             if (!e.getValueIsAdjusting()) onRowSelected();
         });
         table.getColumnModel().getColumn(3).setCellRenderer(new DetectionTypeRenderer());
+        TableRowSorter<TableModel> analysisSorter = SortableTableHelper.install(table, 0, SortOrder.DESCENDING);
+        SortableTableHelper.setComparator(analysisSorter, 3, (a, b) -> {
+            String la = ((SSRFCandidate.DetectionType) a).getLabel();
+            String lb = ((SSRFCandidate.DetectionType) b).getLabel();
+            return la.compareToIgnoreCase(lb);
+        });
+        table.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
 
         JPopupMenu menu = new JPopupMenu();
         JMenuItem attackAll = new JMenuItem("Attack All");
@@ -102,8 +114,9 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             }
             if (rows != null) {
                 for (int r : rows) {
-                    if (r >= 0 && r < candidates.size()) {
-                        selected.add(candidates.get(r));
+                    int mr = SortableTableHelper.viewToModel(table, r);
+                    if (mr >= 0 && mr < candidates.size()) {
+                        selected.add(candidates.get(mr));
                     }
                 }
             }
@@ -123,9 +136,10 @@ public class NinjaSSRFTab extends JPanel implements ITab {
                 return; // only for single-selection
             }
             int r = rows[0];
-            if (r < 0 || r >= candidates.size()) return;
+            int mr = SortableTableHelper.viewToModel(table, r);
+            if (mr < 0 || mr >= candidates.size()) return;
             java.util.List<SSRFCandidate> selected = new java.util.ArrayList<>();
-            selected.add(candidates.get(r));
+            selected.add(candidates.get(mr));
             openAttackTab(selected);
             if (attackPanel != null) {
                 attackPanel.setActiveAttackModeInternalPorts();
@@ -136,10 +150,11 @@ public class NinjaSSRFTab extends JPanel implements ITab {
         JMenuItem dosHeavy = new JMenuItem("DoS via heavy file");
         dosHeavy.addActionListener(e -> {
             int row = table.getSelectedRow();
-            if (row < 0 || row >= candidates.size()) {
+            int mr = SortableTableHelper.viewToModel(table, row);
+            if (mr < 0 || mr >= candidates.size()) {
                 return;
             }
-            SSRFCandidate c = candidates.get(row);
+            SSRFCandidate c = candidates.get(mr);
             java.util.List<SSRFCandidate> selected = new java.util.ArrayList<>();
             selected.add(c);
             // Step 1: move to Attacks tab with this target loaded.
@@ -154,10 +169,11 @@ public class NinjaSSRFTab extends JPanel implements ITab {
         JMenuItem fileRead = new JMenuItem("Internal file / metadata read");
         fileRead.addActionListener(e -> {
             int row = table.getSelectedRow();
-            if (row < 0 || row >= candidates.size()) {
+            int mr = SortableTableHelper.viewToModel(table, row);
+            if (mr < 0 || mr >= candidates.size()) {
                 return;
             }
-            SSRFCandidate c = candidates.get(row);
+            SSRFCandidate c = candidates.get(mr);
             java.util.List<SSRFCandidate> selected = new java.util.ArrayList<>();
             selected.add(c);
             // Step 1: move to Attacks tab with this target loaded.
@@ -178,8 +194,9 @@ public class NinjaSSRFTab extends JPanel implements ITab {
             }
             if (rows == null || rows.length == 0) return;
             int row = rows[0];
-            if (row < 0 || row >= candidates.size()) return;
-            SSRFCandidate c = candidates.get(row);
+            int mr = SortableTableHelper.viewToModel(table, row);
+            if (mr < 0 || mr >= candidates.size()) return;
+            SSRFCandidate c = candidates.get(mr);
             IHttpRequestResponse msg = c.getMessageInfo();
             if (msg != null) {
                 openExploiterTab(msg);
@@ -498,6 +515,7 @@ public class NinjaSSRFTab extends JPanel implements ITab {
                         candidates.addAll(batch);
                         if (!batch.isEmpty()) {
                             tableModel.fireTableRowsInserted(start, candidates.size() - 1);
+                            SortableTableHelper.refreshSort(table);
                         }
                     });
                 }
@@ -526,14 +544,21 @@ public class NinjaSSRFTab extends JPanel implements ITab {
     }
 
     private void onRowSelected() {
-        int row = table.getSelectedRow();
-        if (row < 0 || row >= candidates.size()) {
+        int viewRow = table.getSelectedRow();
+        if (viewRow < 0 || viewRow >= table.getRowCount()) {
             requestArea.setText("");
             responseArea.setText("");
             clearRequestHighlights();
             return;
         }
-        SSRFCandidate c = candidates.get(row);
+        int modelRow = SortableTableHelper.viewToModel(table, viewRow);
+        if (modelRow < 0 || modelRow >= candidates.size()) {
+            requestArea.setText("");
+            responseArea.setText("");
+            clearRequestHighlights();
+            return;
+        }
+        SSRFCandidate c = candidates.get(modelRow);
         IHttpRequestResponse msg = c.getMessageInfo();
         if (msg != null) {
             byte[] req = msg.getRequest();
@@ -589,12 +614,15 @@ public class NinjaSSRFTab extends JPanel implements ITab {
     }
 
     private void removeSelected() {
-        int row = table.getSelectedRow();
-        if (row < 0 || row >= candidates.size()) return;
-        SSRFCandidate c = candidates.get(row);
+        int viewRow = table.getSelectedRow();
+        if (viewRow < 0) return;
+        int modelRow = SortableTableHelper.viewToModel(table, viewRow);
+        if (modelRow < 0 || modelRow >= candidates.size()) return;
+        SSRFCandidate c = candidates.get(modelRow);
         seenKeys.remove(c.dedupeKey());
-        candidates.remove(row);
-        tableModel.fireTableRowsDeleted(row, row);
+        candidates.remove(modelRow);
+        tableModel.fireTableRowsDeleted(modelRow, modelRow);
+        SortableTableHelper.refreshSort(table);
         requestArea.setText("");
         responseArea.setText("");
         clearRequestHighlights();
@@ -606,6 +634,7 @@ public class NinjaSSRFTab extends JPanel implements ITab {
         seenKeys.clear();
         if (n > 0) {
             tableModel.fireTableRowsDeleted(0, n - 1);
+            SortableTableHelper.refreshSort(table);
         }
         requestArea.setText("");
         responseArea.setText("");
@@ -693,7 +722,7 @@ public class NinjaSSRFTab extends JPanel implements ITab {
         public Object getValueAt(int row, int col) {
             SSRFCandidate c = list.get(row);
             switch (col) {
-                case 0: return row + 1;
+                case 0: return c.getInsertionOrder();
                 case 1: return c.getMethod();
                 case 2: return c.getUrl();
                 case 3: return c.getDetectionType();

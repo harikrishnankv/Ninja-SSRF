@@ -4,12 +4,15 @@ import burp.IHttpRequestResponse;
 
 import java.net.URL;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Represents a potential SSRF endpoint detected by scanning.
  * Includes offsets into the raw request for highlighting the matched pattern.
  */
 public class SSRFCandidate {
+
+    private static final AtomicLong INSERT_SEQ = new AtomicLong();
 
     public enum DetectionType {
         URL_PARAM("URL param"),
@@ -35,6 +38,8 @@ public class SSRFCandidate {
     private final String paramName;  // optional: which param triggered detection
     /** Value that triggered detection; used for deduplication (cookie/header especially). */
     private final String matchValue;
+    /** Monotonic id for default table sort (newest / last pulled first). */
+    private final long insertionOrder;
     private final IHttpRequestResponse messageInfo;
     private final int highlightStart;
     private final int highlightEnd;
@@ -47,6 +52,7 @@ public class SSRFCandidate {
         this.detectionType = detectionType;
         this.paramName = paramName != null ? paramName : "";
         this.matchValue = matchValue != null ? matchValue : "";
+        this.insertionOrder = INSERT_SEQ.incrementAndGet();
         this.messageInfo = messageInfo;
         this.highlightStart = highlightStart;
         this.highlightEnd = highlightEnd;
@@ -54,6 +60,10 @@ public class SSRFCandidate {
 
     public String getMatchValue() {
         return matchValue;
+    }
+
+    public long getInsertionOrder() {
+        return insertionOrder;
     }
 
     /**

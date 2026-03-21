@@ -7,7 +7,11 @@ import burp.ITab;
 import burp.IParameter;
 import burp.IRequestInfo;
 
+import ninja.ssrf.ui.SortKeys;
+import ninja.ssrf.ui.SortableTableHelper;
+
 import javax.swing.*;
+import javax.swing.SortOrder;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.text.DefaultHighlighter;
 import javax.swing.text.Highlighter;
@@ -41,6 +45,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private final JComboBox<ParamGroup> groupCombo;
     private final DefaultListModel<String> availableModel = new DefaultListModel<>();
     private final JList<String> availableList = new JList<>(availableModel);
+    /** Descriptor scan order before optional A–Z sort (for stable “scan order” mode). */
+    private final java.util.List<String> availableListScanOrder = new java.util.ArrayList<>();
+    private JComboBox<String> availableSortCombo;
 
     private final AttackParamsTableModel attackParamsModel = new AttackParamsTableModel();
     private final JTable attackParamsTable = new JTable(attackParamsModel);
@@ -96,6 +103,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private JLabel fileTargetLabel;
     private DefaultListModel<String> fileTargetsModel;
     private JList<String> fileTargetsList;
+    private final java.util.List<String> fileTargetsScanOrder = new java.util.ArrayList<>();
+    private JComboBox<String> fileTargetsSortCombo;
     private JCheckBox fileTryAllCheck;
     private JTextField fileCustomTargetField;
     private JSpinner fileThreadsSpinner;
@@ -229,12 +238,22 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 }
             }
         });
-        leftParams.add(new JScrollPane(availableList), BorderLayout.CENTER);
+        JPanel availableWrap = new JPanel(new BorderLayout(0, 4));
+        availableSortCombo = new JComboBox<>(new String[] {
+                "Order: scan order", "A–Z", "Z–A"
+        });
+        availableSortCombo.setToolTipText("Sort the available-parameter list; selection matches by label.");
+        availableSortCombo.addActionListener(e -> resortAvailableListModel());
+        availableWrap.add(availableSortCombo, BorderLayout.NORTH);
+        availableWrap.add(new JScrollPane(availableList), BorderLayout.CENTER);
+        leftParams.add(availableWrap, BorderLayout.CENTER);
         leftParams.setBorder(BorderFactory.createTitledBorder("Available parameters"));
 
         // Right: parameters to attack, with small Remove button on the right
         JPanel rightParams = new JPanel(new BorderLayout(4, 4));
         attackParamsTable.setFillsViewportHeight(true);
+        SortableTableHelper.install(attackParamsTable, 0, SortOrder.DESCENDING);
+        attackParamsTable.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
         rightParams.setBorder(BorderFactory.createTitledBorder("Parameters to attack"));
         rightParams.add(new JScrollPane(attackParamsTable), BorderLayout.CENTER);
 
@@ -407,6 +426,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             availableModel.clear();
             currentParamDescriptors = new ArrayList<>();
             attackParamsModel.setParams(new ArrayList<>());
+            SortableTableHelper.refreshSort(attackParamsTable);
             return;
         }
         byte[] req = msg.getRequest();
@@ -415,6 +435,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             availableModel.clear();
             currentParamDescriptors = new ArrayList<>();
             attackParamsModel.setParams(new ArrayList<>());
+            SortableTableHelper.refreshSort(attackParamsTable);
             return;
         }
         String reqText = helpers.bytesToString(req);
@@ -470,7 +491,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 for (IParameter p : params) {
                     if (autoName.equals(p.getName())) {
                         String loc = typeLabel(p.getType());
-                        current.add(new AttackParam(targetIndices[idx], autoName, loc, "auto"));
+                        current.add(new AttackParam(targetIndices[idx], autoName, loc, "auto", SortKeys.next()));
                         break;
                     }
                 }
@@ -478,9 +499,11 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             paramsByKey.put(key, current);
         }
         attackParamsModel.setParams(current);
+        SortableTableHelper.refreshSort(attackParamsTable);
     }
 
     private void refreshAvailableList() {
+        availableListScanOrder.clear();
         availableModel.clear();
         if (currentParamDescriptors == null) return;
         ParamGroup selectedGroup = (ParamGroup) groupCombo.getSelectedItem();
@@ -491,31 +514,82 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             if (selectedGroup == ParamGroup.HEADERS) {
                 label = d.name; // full header line
             }
-            availableModel.addElement(label);
+            availableListScanOrder.add(label);
         }
+        applyAvailableListSort();
+    }
+
+    private void applyAvailableListSort() {
+        if (availableSortCombo == null) {
+            return;
+        }
+        java.util.List<String> items = new java.util.ArrayList<>(availableListScanOrder);
+        int mode = availableSortCombo.getSelectedIndex();
+        if (mode == 1) {
+            items.sort(String.CASE_INSENSITIVE_ORDER);
+        } else if (mode == 2) {
+            items.sort((a, b) -> b.compareToIgnoreCase(a));
+        }
+        availableModel.clear();
+        for (String s : items) {
+            availableModel.addElement(s);
+        }
+    }
+
+    private void resortAvailableListModel() {
+        applyAvailableListSort();
+    }
+
+    private void applyFileTargetsSort() {
+        if (fileTargetsModel == null || fileTargetsSortCombo == null) {
+            return;
+        }
+        java.util.List<String> items = new java.util.ArrayList<>(fileTargetsScanOrder);
+        int mode = fileTargetsSortCombo.getSelectedIndex();
+        if (mode == 1) {
+            items.sort(String.CASE_INSENSITIVE_ORDER);
+        } else if (mode == 2) {
+            items.sort((a, b) -> b.compareToIgnoreCase(a));
+        }
+        fileTargetsModel.clear();
+        for (String s : items) {
+            fileTargetsModel.addElement(s);
+        }
+    }
+
+    private ParamDescriptor findDescriptorForAvailableSelection() {
+        String selectedLabel = availableList.getSelectedValue();
+        if (selectedLabel == null || currentParamDescriptors == null) {
+            return null;
+        }
+        ParamGroup selectedGroup = (ParamGroup) groupCombo.getSelectedItem();
+        if (selectedGroup == null) {
+            selectedGroup = ParamGroup.URL_PARAMS;
+        }
+        for (ParamDescriptor d : currentParamDescriptors) {
+            if (groupOf(d) != selectedGroup) {
+                continue;
+            }
+            String label = d.name;
+            if (selectedLabel.equals(label)) {
+                return d;
+            }
+        }
+        return null;
     }
 
     private void onAvailableSelected() {
         clearHighlights();
-        int idx = availableList.getSelectedIndex();
-        if (idx < 0 || idx >= availableModel.size()) return;
-        ParamGroup selectedGroup = (ParamGroup) groupCombo.getSelectedItem();
-        if (selectedGroup == null) selectedGroup = ParamGroup.URL_PARAMS;
-
-        int seen = -1;
-        for (ParamDescriptor d : currentParamDescriptors) {
-            if (groupOf(d) != selectedGroup) continue;
-            seen++;
-            if (seen == idx) {
-                if (d.start >= 0 && d.end > d.start) {
-                    Highlighter h = requestArea.getHighlighter();
-                    try {
-                        h.addHighlight(d.start, d.end, selectionHighlight);
-                        requestArea.setCaretPosition(d.start);
-                    } catch (BadLocationException ignored) {}
-                }
-                break;
-            }
+        ParamDescriptor d = findDescriptorForAvailableSelection();
+        if (d == null) {
+            return;
+        }
+        if (d.start >= 0 && d.end > d.start) {
+            Highlighter h = requestArea.getHighlighter();
+            try {
+                h.addHighlight(d.start, d.end, selectionHighlight);
+                requestArea.setCaretPosition(d.start);
+            } catch (BadLocationException ignored) {}
         }
     }
 
@@ -530,40 +604,48 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         String key = keyFor(target);
         List<AttackParam> list = paramsByKey.computeIfAbsent(key, k -> new ArrayList<>());
 
-        int idx = availableList.getSelectedIndex();
-        if (idx < 0) return;
+        if (availableList.getSelectedIndex() < 0) {
+            return;
+        }
 
         ParamGroup selectedGroup = (ParamGroup) groupCombo.getSelectedItem();
-        if (selectedGroup == null) selectedGroup = ParamGroup.URL_PARAMS;
+        if (selectedGroup == null) {
+            selectedGroup = ParamGroup.URL_PARAMS;
+        }
 
-        int seen = -1;
-        for (ParamDescriptor d : currentParamDescriptors) {
-            if (groupOf(d) != selectedGroup) continue;
-            seen++;
-            if (seen == idx) {
-                String loc = groupLabel(selectedGroup, d.type);
-                boolean exists = list.stream().anyMatch(ap -> ap.targetIndex == targetIndices[targetIdx]
-                        && ap.name.equals(d.name) && ap.location.equals(loc));
-                if (!exists) {
-                    list.add(new AttackParam(targetIndices[targetIdx], d.name, loc, "manual"));
-                }
-                break;
-            }
+        ParamDescriptor d = findDescriptorForAvailableSelection();
+        if (d == null) {
+            return;
+        }
+        String loc = groupLabel(selectedGroup, d.type);
+        boolean exists = list.stream().anyMatch(ap -> ap.targetIndex == targetIndices[targetIdx]
+                && ap.name.equals(d.name) && ap.location.equals(loc));
+        if (!exists) {
+            list.add(new AttackParam(targetIndices[targetIdx], d.name, loc, "manual", SortKeys.next()));
         }
         attackParamsModel.setParams(list);
+        SortableTableHelper.refreshSort(attackParamsTable);
     }
 
     private void removeSelectedAttackParam() {
-        int row = attackParamsTable.getSelectedRow();
-        if (row < 0) return;
+        int viewRow = attackParamsTable.getSelectedRow();
+        if (viewRow < 0) {
+            return;
+        }
+        int modelRow = SortableTableHelper.viewToModel(attackParamsTable, viewRow);
         int targetIdx = targetCombo.getSelectedIndex();
-        if (targetIdx < 0 || targetIdx >= targets.size()) return;
+        if (targetIdx < 0 || targetIdx >= targets.size()) {
+            return;
+        }
         SSRFCandidate target = targets.get(targetIdx);
         String key = keyFor(target);
         List<AttackParam> list = paramsByKey.get(key);
-        if (list == null || row >= list.size()) return;
-        list.remove(row);
+        if (list == null || modelRow < 0 || modelRow >= list.size()) {
+            return;
+        }
+        list.remove(modelRow);
         attackParamsModel.setParams(list);
+        SortableTableHelper.refreshSort(attackParamsTable);
     }
 
     private static String typeLabel(byte type) {
@@ -633,11 +715,13 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         final String name;
         final String location;
         final String source; // auto or manual
-        AttackParam(int targetIndex, String name, String location, String source) {
+        final long sortKey;
+        AttackParam(int targetIndex, String name, String location, String source, long sortKey) {
             this.targetIndex = targetIndex;
             this.name = name;
             this.location = location;
             this.source = source;
+            this.sortKey = sortKey;
         }
     }
 
@@ -669,7 +753,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         public Object getValueAt(int rowIndex, int columnIndex) {
             AttackParam p = rows.get(rowIndex);
             switch (columnIndex) {
-                case 0: return rowIndex + 1;
+                case 0: return p.sortKey;
                 case 1: return p.targetIndex;
                 case 2: return p.name;
                 case 3: return p.location;
@@ -686,19 +770,21 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         final int port;
         final String service;
         final String note;
-        PortResult(int port, String service, String note) {
+        final long sortKey;
+        PortResult(int port, String service, String note, long sortKey) {
             this.port = port;
             this.service = service;
             this.note = note;
+            this.sortKey = sortKey;
         }
     }
 
     private static class PortResultTableModel extends AbstractTableModel {
-        private final String[] cols = {"Port", "Service", "Notes"};
+        private final String[] cols = {"#", "Port", "Service", "Notes"};
         private final java.util.List<PortResult> rows = new java.util.ArrayList<>();
 
         void addResult(int port, String service, String note) {
-            rows.add(new PortResult(port, service, note));
+            rows.add(new PortResult(port, service, note, SortKeys.next()));
             fireTableRowsInserted(rows.size() - 1, rows.size() - 1);
         }
 
@@ -728,15 +814,17 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         public Object getValueAt(int rowIndex, int columnIndex) {
             PortResult r = rows.get(rowIndex);
             switch (columnIndex) {
-                case 0: return r.port;
-                case 1: return r.service;
-                case 2: return r.note;
+                case 0: return r.sortKey;
+                case 1: return r.port;
+                case 2: return r.service;
+                case 3: return r.note;
                 default: return "";
             }
         }
     }
 
     private static class AttackRow {
+        final long sortKey;
         final int port;
         final String url;
         final int status;
@@ -745,8 +833,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         final byte[] request;
         final byte[] response;
 
-        AttackRow(int port, String url, int status, long elapsedMs, int length,
+        AttackRow(long sortKey, int port, String url, int status, long elapsedMs, int length,
                   byte[] request, byte[] response) {
+            this.sortKey = sortKey;
             this.port = port;
             this.url = url;
             this.status = status;
@@ -763,7 +852,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
 
         void addAttack(int port, String url, int status, long elapsedMs, int length,
                        byte[] request, byte[] response) {
-            rows.add(new AttackRow(port, url, status, elapsedMs, length, request, response));
+            rows.add(new AttackRow(SortKeys.next(), port, url, status, elapsedMs, length, request, response));
             int idx = rows.size() - 1;
             fireTableRowsInserted(idx, idx);
         }
@@ -794,7 +883,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         public Object getValueAt(int rowIndex, int columnIndex) {
             AttackRow r = rows.get(rowIndex);
             switch (columnIndex) {
-                case 0: return rowIndex + 1;
+                case 0: return r.sortKey;
                 case 1: return r.port;
                 case 2: return r.status;
                 case 3: return r.elapsedMs;
@@ -811,6 +900,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     }
 
     private static class DosAttackRow {
+        final long sortKey;
         final int index;
         final int status;
         final long elapsedMs;
@@ -819,8 +909,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         final byte[] request;
         final byte[] response;
 
-        DosAttackRow(int index, int status, long elapsedMs, int length, String url,
+        DosAttackRow(long sortKey, int index, int status, long elapsedMs, int length, String url,
                      byte[] request, byte[] response) {
+            this.sortKey = sortKey;
             this.index = index;
             this.status = status;
             this.elapsedMs = elapsedMs;
@@ -832,7 +923,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     }
 
     private static class DosAttackTableModel extends AbstractTableModel {
-        private final String[] cols = {"#", "Status", "Time (ms)", "Length", "URL"};
+        private final String[] cols = {"#", "Req", "Status", "Time (ms)", "Length", "URL"};
         private final java.util.List<DosAttackRow> rows = new java.util.ArrayList<>();
 
         void addAttack(DosAttackRow row) {
@@ -867,11 +958,12 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         public Object getValueAt(int rowIndex, int columnIndex) {
             DosAttackRow r = rows.get(rowIndex);
             switch (columnIndex) {
-                case 0: return r.index;
-                case 1: return r.status;
-                case 2: return r.elapsedMs;
-                case 3: return r.length;
-                case 4: return r.url;
+                case 0: return r.sortKey;
+                case 1: return r.index;
+                case 2: return r.status;
+                case 3: return r.elapsedMs;
+                case 4: return r.length;
+                case 5: return r.url;
                 default: return "";
             }
         }
@@ -883,6 +975,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     }
 
     private static class FileAttackRow {
+        final long sortKey;
         final int index;
         final String target;
         final int status;
@@ -891,8 +984,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         final byte[] request;
         final byte[] response;
 
-        FileAttackRow(int index, String target, int status, long elapsedMs, int length,
+        FileAttackRow(long sortKey, int index, String target, int status, long elapsedMs, int length,
                       byte[] request, byte[] response) {
+            this.sortKey = sortKey;
             this.index = index;
             this.target = target;
             this.status = status;
@@ -939,7 +1033,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         public Object getValueAt(int rowIndex, int columnIndex) {
             FileAttackRow r = rows.get(rowIndex);
             switch (columnIndex) {
-                case 0: return r.index;
+                case 0: return r.sortKey;
                 case 1: return r.target;
                 case 2: return r.status;
                 case 3: return r.elapsedMs;
@@ -1031,6 +1125,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             attackTableModel = new AttackTableModel();
             attackTable = new JTable(attackTableModel);
             attackTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+            SortableTableHelper.install(attackTable, 0, SortOrder.DESCENDING);
+            attackTable.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
             JScrollPane tableScroll = new JScrollPane(attackTable);
             tableScroll.setBorder(BorderFactory.createTitledBorder("Attack requests"));
 
@@ -1237,14 +1333,24 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 "file://////etc/passwd"
         };
         fileTargetsModel = new DefaultListModel<>();
+        fileTargetsScanOrder.clear();
         for (String p : presets) {
-            fileTargetsModel.addElement(p);
+            fileTargetsScanOrder.add(p);
         }
+        fileTargetsSortCombo = new JComboBox<>(new String[] {
+                "Order: list order", "A–Z", "Z–A"
+        });
+        fileTargetsSortCombo.setToolTipText("Sort the payloads list.");
+        fileTargetsSortCombo.addActionListener(e -> applyFileTargetsSort());
+        applyFileTargetsSort();
         fileTargetsList = new JList<>(fileTargetsModel);
         fileTargetsList.setVisibleRowCount(16);
         fileTargetsList.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
         JScrollPane targetScroll = new JScrollPane(fileTargetsList);
-        leftPanel.add(targetScroll, BorderLayout.CENTER);
+        JPanel fileListHeader = new JPanel(new BorderLayout(0, 4));
+        fileListHeader.add(fileTargetsSortCombo, BorderLayout.NORTH);
+        fileListHeader.add(targetScroll, BorderLayout.CENTER);
+        leftPanel.add(fileListHeader, BorderLayout.CENTER);
 
         JPanel payloadToolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 6));
         JButton loadFileBtn = new JButton("Load from file…");
@@ -1260,10 +1366,11 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 while ((line = r.readLine()) != null) {
                     line = line.trim();
                     if (line.isEmpty() || line.startsWith("#")) continue;
-                    fileTargetsModel.addElement(line);
+                    fileTargetsScanOrder.add(line);
                     added++;
                 }
                 if (added > 0) {
+                    applyFileTargetsSort();
                     JOptionPane.showMessageDialog(fileConfigDialog,
                             "Added " + added + " payload(s) from file.",
                             "Ninja SSRF", JOptionPane.INFORMATION_MESSAGE);
@@ -1281,7 +1388,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             String v = fileCustomTargetField.getText();
             if (v != null) v = v.trim();
             if (v != null && !v.isEmpty()) {
-                fileTargetsModel.addElement(v);
+                fileTargetsScanOrder.add(0, v);
+                applyFileTargetsSort();
                 fileCustomTargetField.setText("");
             }
         });
@@ -1867,6 +1975,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         // Results table (right side) – only open ports are shown here
         portResultModel = new PortResultTableModel();
         resultTable = new JTable(portResultModel);
+        SortableTableHelper.install(resultTable, 0, SortOrder.DESCENDING);
+        resultTable.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
         JScrollPane resultsScroll = new JScrollPane(resultTable);
         resultsScroll.setBorder(BorderFactory.createTitledBorder("Results"));
 
@@ -1931,6 +2041,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                                      byte[] request, byte[] response) {
         if (attackTableModel == null) return;
         attackTableModel.addAttack(port, url, status, elapsedMs, length, request, response);
+        if (attackTable != null) {
+            SortableTableHelper.refreshSort(attackTable);
+        }
     }
 
     /**
@@ -1952,6 +2065,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         currentParamDescriptors = new ArrayList<>();
         availableModel.clear();
         attackParamsModel.setParams(new ArrayList<>());
+        SortableTableHelper.refreshSort(attackParamsTable);
 
         // Close attack dialog if open
         if (attackDialog != null) {
@@ -2175,6 +2289,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             dosAttackTableModel = new DosAttackTableModel();
             dosAttackTable = new JTable(dosAttackTableModel);
             dosAttackTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+            SortableTableHelper.install(dosAttackTable, 0, SortOrder.DESCENDING);
+            dosAttackTable.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
             JScrollPane tableScroll = new JScrollPane(dosAttackTable);
             tableScroll.setBorder(BorderFactory.createTitledBorder("DoS requests"));
 
@@ -2233,7 +2349,10 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private void recordDosAttack(int index, int status, long elapsedMs, int length, String url,
                                  byte[] request, byte[] response) {
         if (dosAttackTableModel == null) return;
-        dosAttackTableModel.addAttack(new DosAttackRow(index, status, elapsedMs, length, url, request, response));
+        dosAttackTableModel.addAttack(new DosAttackRow(SortKeys.next(), index, status, elapsedMs, length, url, request, response));
+        if (dosAttackTable != null) {
+            SortableTableHelper.refreshSort(dosAttackTable);
+        }
     }
 
     private void updateDosDetailFromSelection() {
@@ -2422,6 +2541,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             fileAttackTableModel = new FileAttackTableModel();
             fileAttackTable = new JTable(fileAttackTableModel);
             fileAttackTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+            SortableTableHelper.install(fileAttackTable, 0, SortOrder.DESCENDING);
+            fileAttackTable.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
             JScrollPane tableScroll = new JScrollPane(fileAttackTable);
             tableScroll.setBorder(BorderFactory.createTitledBorder("File/metadata requests"));
 
@@ -2480,7 +2601,10 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private void recordFileAttack(int index, String target, int status, long elapsedMs, int length,
                                   byte[] request, byte[] response) {
         if (fileAttackTableModel == null) return;
-        fileAttackTableModel.addAttack(new FileAttackRow(index, target, status, elapsedMs, length, request, response));
+        fileAttackTableModel.addAttack(new FileAttackRow(SortKeys.next(), index, target, status, elapsedMs, length, request, response));
+        if (fileAttackTable != null) {
+            SortableTableHelper.refreshSort(fileAttackTable);
+        }
     }
 
     private void updateFileDetailFromSelection() {
@@ -2566,6 +2690,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         if (portResultModel == null) return;
         String service = COMMON_PORT_SERVICES.getOrDefault(port, "");
         portResultModel.addResult(port, service, note != null ? note : "");
+        if (resultTable != null) {
+            SortableTableHelper.refreshSort(resultTable);
+        }
     }
 
     /**
