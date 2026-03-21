@@ -1,0 +1,703 @@
+package ninja.ssrf;
+
+import burp.IBurpExtenderCallbacks;
+import burp.IExtensionHelpers;
+import burp.IHttpRequestResponse;
+import burp.ITab;
+import burp.IRequestInfo;
+
+import javax.swing.*;
+import javax.swing.table.AbstractTableModel;
+import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.text.BadLocationException;
+import javax.swing.text.DefaultHighlighter;
+import javax.swing.text.Highlighter;
+import java.awt.*;
+import ninja.ssrf.exploit.SSRFExploiterTab;
+
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+/**
+ * Ninja SSRF main tab.
+ * - Analysis sub-tab: list of detected SSRF candidates with request/response.
+ * - Attacks sub-tab: created lazily when user chooses "Attack All" from context menu.
+ */
+public class NinjaSSRFTab extends JPanel implements ITab {
+
+    private static final Color URL_PARAM_COLOR = new Color(220, 240, 255);
+    private static final Color BODY_PARAM_COLOR = new Color(255, 245, 220);
+    private static final int BATCH_SIZE = 50;
+    private static final int BATCH_DELAY_MS = 120;
+
+    private final IBurpExtenderCallbacks callbacks;
+    private final IExtensionHelpers helpers;
+
+    private final List<SSRFCandidate> candidates = new CopyOnWriteArrayList<>();
+    private final Set<String> seenKeys = ConcurrentHashMap.newKeySet();
+
+    private final CandidatesTableModel tableModel;
+    private final JTable table;
+    private final JTextArea requestArea;
+    private final JTextArea responseArea;
+
+    private final Highlighter.HighlightPainter urlHighlightPainter =
+            new DefaultHighlighter.DefaultHighlightPainter(new Color(173, 216, 230));
+    private final Highlighter.HighlightPainter bodyHighlightPainter =
+            new DefaultHighlighter.DefaultHighlightPainter(new Color(255, 228, 181));
+
+    private int lastProcessedHistoryIndex = 0;
+    private volatile boolean scanning = false;
+    private JButton pullButton;
+
+    private final JTabbedPane tabbedPane;
+    private final JPanel analysisPanel;
+    private NinjaSSRFAttackTab attackPanel; // created lazily on first Attack All
+    private SSRFExploiterTab exploiterPanel; // created lazily on first Auto Exploit SSRF
+    private JComponent internalConfigPanel;  // lazily created Internal/XSPA tab
+    private JComponent dosConfigPanel;       // lazily created DoS/Heavy-file tab
+    private JComponent fileConfigPanel;      // lazily created Internal file/metadata tab
+
+    private enum SubTabType {
+        ATTACK,
+        EXPLOITER,
+        INTERNAL_CONFIG,
+        DOS_CONFIG,
+        FILE_CONFIG
+    }
+
+    public NinjaSSRFTab(IBurpExtenderCallbacks callbacks) {
+        this.callbacks = callbacks;
+        this.helpers = callbacks.getHelpers();
+
+        setLayout(new BorderLayout());
+        tabbedPane = new JTabbedPane();
+        analysisPanel = new JPanel(new BorderLayout());
+
+        // Analysis table and context menu
+        tableModel = new CandidatesTableModel(candidates);
+        table = new JTable(tableModel);
+        table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+        table.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) onRowSelected();
+        });
+        table.getColumnModel().getColumn(3).setCellRenderer(new DetectionTypeRenderer());
+
+        JPopupMenu menu = new JPopupMenu();
+        JMenuItem attackAll = new JMenuItem("Attack All");
+        attackAll.addActionListener(e -> {
+            int[] rows = table.getSelectedRows();
+            java.util.List<SSRFCandidate> selected = new java.util.ArrayList<>();
+            if (rows == null || rows.length == 0) {
+                int r = table.getSelectedRow();
+                if (r >= 0) rows = new int[]{r};
+            }
+            if (rows != null) {
+                for (int r : rows) {
+                    if (r >= 0 && r < candidates.size()) {
+                        selected.add(candidates.get(r));
+                    }
+                }
+            }
+            if (!selected.isEmpty()) {
+                openAttackTab(selected);
+                if (attackPanel != null) {
+                    attackPanel.setActiveAttackModeAll();
+                }
+            }
+        });
+        menu.add(attackAll);
+
+        JMenuItem internalXspa = new JMenuItem("Internal Port enumeration / XSPA");
+        internalXspa.addActionListener(e -> {
+            int[] rows = table.getSelectedRows();
+            if (rows == null || rows.length != 1) {
+                return; // only for single-selection
+            }
+            int r = rows[0];
+            if (r < 0 || r >= candidates.size()) return;
+            java.util.List<SSRFCandidate> selected = new java.util.ArrayList<>();
+            selected.add(candidates.get(r));
+            openAttackTab(selected);
+            if (attackPanel != null) {
+                attackPanel.setActiveAttackModeInternalPorts();
+            }
+        });
+        menu.add(internalXspa);
+
+        JMenuItem dosHeavy = new JMenuItem("DoS via heavy file");
+        dosHeavy.addActionListener(e -> {
+            int row = table.getSelectedRow();
+            if (row < 0 || row >= candidates.size()) {
+                return;
+            }
+            SSRFCandidate c = candidates.get(row);
+            java.util.List<SSRFCandidate> selected = new java.util.ArrayList<>();
+            selected.add(c);
+            // Step 1: move to Attacks tab with this target loaded.
+            openAttackTab(selected);
+            // Step 2 (parameter selection) happens inside the Attacks tab UI.
+            if (attackPanel != null) {
+                attackPanel.setActiveAttackModeDosHeavy();
+            }
+        });
+        menu.add(dosHeavy);
+
+        JMenuItem fileRead = new JMenuItem("Internal file / metadata read");
+        fileRead.addActionListener(e -> {
+            int row = table.getSelectedRow();
+            if (row < 0 || row >= candidates.size()) {
+                return;
+            }
+            SSRFCandidate c = candidates.get(row);
+            java.util.List<SSRFCandidate> selected = new java.util.ArrayList<>();
+            selected.add(c);
+            // Step 1: move to Attacks tab with this target loaded.
+            openAttackTab(selected);
+            // Step 2 (parameter selection) happens inside the Attacks tab UI.
+            if (attackPanel != null) {
+                attackPanel.setActiveAttackModeFileMetadata();
+            }
+        });
+        menu.add(fileRead);
+
+        JMenuItem autoExploit = new JMenuItem("Auto Exploit SSRF");
+        autoExploit.addActionListener(e -> {
+            int[] rows = table.getSelectedRows();
+            if (rows == null || rows.length == 0) {
+                int r = table.getSelectedRow();
+                if (r >= 0) rows = new int[]{r};
+            }
+            if (rows == null || rows.length == 0) return;
+            int row = rows[0];
+            if (row < 0 || row >= candidates.size()) return;
+            SSRFCandidate c = candidates.get(row);
+            IHttpRequestResponse msg = c.getMessageInfo();
+            if (msg != null) {
+                openExploiterTab(msg);
+            }
+        });
+        menu.add(autoExploit);
+
+        table.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mousePressed(java.awt.event.MouseEvent e) { maybeShow(e); }
+            @Override
+            public void mouseReleased(java.awt.event.MouseEvent e) { maybeShow(e); }
+            private void maybeShow(java.awt.event.MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    int row = table.rowAtPoint(e.getPoint());
+                    if (row != -1 && !table.isRowSelected(row)) {
+                        table.setRowSelectionInterval(row, row);
+                    }
+                    int[] rows = table.getSelectedRows();
+                    // Enable individual single-target attacks only for single-selection
+                    boolean single = rows != null && rows.length == 1;
+                    internalXspa.setEnabled(single);
+                    dosHeavy.setEnabled(single);
+                    fileRead.setEnabled(single);
+                    menu.show(e.getComponent(), e.getX(), e.getY());
+                }
+            }
+        });
+
+        JScrollPane tableScroll = new JScrollPane(table);
+        tableScroll.setPreferredSize(new Dimension(800, 200));
+
+        requestArea = new JTextArea(12, 80);
+        requestArea.setEditable(false);
+        requestArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
+        responseArea = new JTextArea(12, 80);
+        responseArea.setEditable(false);
+        responseArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
+
+        JPanel detailPanel = new JPanel(new GridLayout(2, 1, 0, 4));
+        detailPanel.add(new JScrollPane(createLabeledPanel("Request", requestArea)));
+        detailPanel.add(new JScrollPane(createLabeledPanel("Response", responseArea)));
+
+        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableScroll, detailPanel);
+        split.setResizeWeight(0.35);
+
+        analysisPanel.add(split, BorderLayout.CENTER);
+
+        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        pullButton = new JButton("Pull new in-scope items");
+        pullButton.addActionListener(e -> pullNewInScope());
+        toolbar.add(pullButton);
+        JButton removeBtn = new JButton("Remove selected");
+        removeBtn.addActionListener(e -> removeSelected());
+        toolbar.add(removeBtn);
+        JButton clearBtn = new JButton("Clear all");
+        clearBtn.addActionListener(e -> clearAll());
+        toolbar.add(clearBtn);
+        analysisPanel.add(toolbar, BorderLayout.NORTH);
+
+        tabbedPane.addTab("Analysis", analysisPanel);
+        add(tabbedPane, BorderLayout.CENTER);
+    }
+
+    private JPanel createLabeledPanel(String title, JTextArea area) {
+        JPanel p = new JPanel(new BorderLayout());
+        p.setBorder(BorderFactory.createTitledBorder(title));
+        p.add(new JScrollPane(area), BorderLayout.CENTER);
+        return p;
+    }
+
+    /**
+     * Lazily create and show the Attacks sub-tab, and load the selected candidates into it.
+     */
+    private void openAttackTab(java.util.List<SSRFCandidate> selected) {
+        if (attackPanel == null) {
+            attackPanel = new NinjaSSRFAttackTab(callbacks);
+            addClosableSubTab("Param selector", attackPanel, SubTabType.ATTACK);
+        }
+        attackPanel.openAttackFor(selected);
+        tabbedPane.setSelectedComponent(attackPanel);
+    }
+
+    /**
+     * Open the Auto Exploit SSRF sub-tab and run exploitation for the given request.
+     */
+    private void openExploiterTab(IHttpRequestResponse message) {
+        if (exploiterPanel == null) {
+            exploiterPanel = new SSRFExploiterTab(callbacks);
+            addClosableSubTab("SSRF Exploiter", exploiterPanel, SubTabType.EXPLOITER);
+        }
+        exploiterPanel.loadAndExploit(message, false);
+        tabbedPane.setSelectedComponent(exploiterPanel);
+    }
+
+    /**
+     * Close the SSRF Exploiter sub-tab.
+     */
+    public void closeExploiterTab() {
+        if (exploiterPanel != null) {
+            tabbedPane.remove(exploiterPanel);
+            exploiterPanel = null;
+        }
+    }
+
+    /**
+     * Close the Attacks sub-tab (and any Internal/XSPA tab), clearing associated state.
+     */
+    public void closeAttackTab() {
+        if (attackPanel == null) {
+            return;
+        }
+        // Remove Internal/XSPA tab first if present
+        if (internalConfigPanel != null) {
+            tabbedPane.remove(internalConfigPanel);
+            internalConfigPanel = null;
+        }
+        if (dosConfigPanel != null) {
+            tabbedPane.remove(dosConfigPanel);
+            dosConfigPanel = null;
+        }
+        if (fileConfigPanel != null) {
+            tabbedPane.remove(fileConfigPanel);
+            fileConfigPanel = null;
+        }
+        // Let the attack panel release heavy state and dialogs
+        attackPanel.disposeAllAttackState();
+        tabbedPane.remove(attackPanel);
+        attackPanel = null;
+    }
+
+    /**
+     * Ensure the Internal/XSPA configuration sub-tab exists, creating it from the
+     * attack panel's configuration UI if needed.
+     */
+    private void ensureInternalConfigTab() {
+        if (attackPanel == null) {
+            return;
+        }
+        if (internalConfigPanel == null) {
+            internalConfigPanel = attackPanel.getInternalConfigPanel();
+            addClosableSubTab("Internal / XSPA", internalConfigPanel, SubTabType.INTERNAL_CONFIG);
+        }
+    }
+
+    /**
+     * Close the Internal/XSPA configuration sub-tab only, clearing its state.
+     */
+    public void closeInternalConfigTab() {
+        if (internalConfigPanel != null) {
+            tabbedPane.remove(internalConfigPanel);
+            internalConfigPanel = null;
+        }
+        if (attackPanel != null) {
+            attackPanel.onInternalConfigClosed();
+        }
+    }
+
+    /**
+     * Close the DoS/Heavy-file configuration sub-tab only, clearing its state.
+     */
+    public void closeDosConfigTab() {
+        if (dosConfigPanel != null) {
+            tabbedPane.remove(dosConfigPanel);
+            dosConfigPanel = null;
+        }
+        if (attackPanel != null) {
+            attackPanel.onDosConfigClosed();
+        }
+    }
+
+    /**
+     * Close the Internal files / Metadata configuration sub-tab only, clearing its state.
+     */
+    public void closeFileConfigTab() {
+        if (fileConfigPanel != null) {
+            tabbedPane.remove(fileConfigPanel);
+            fileConfigPanel = null;
+        }
+        if (attackPanel != null) {
+            attackPanel.onFileConfigClosed();
+        }
+    }
+
+    /**
+     * Ensure the DoS/Heavy-file configuration sub-tab exists, creating it from the
+     * attack panel's configuration UI if needed.
+     */
+    private void ensureDosConfigTab() {
+        if (attackPanel == null) {
+            return;
+        }
+        if (dosConfigPanel == null) {
+            dosConfigPanel = attackPanel.getDosConfigPanel();
+            addClosableSubTab("DoS / Heavy file", dosConfigPanel, SubTabType.DOS_CONFIG);
+        }
+    }
+
+    /**
+     * Open the DoS/Heavy-file configuration tab for the current target selected
+     * in the Attacks UI.
+     */
+    public void openDosConfigForCurrentTarget() {
+        if (attackPanel == null) {
+            return;
+        }
+        ensureDosConfigTab();
+        attackPanel.showDosConfigForCurrentTarget();
+        if (dosConfigPanel != null) {
+            tabbedPane.setSelectedComponent(dosConfigPanel);
+        }
+    }
+
+    /**
+     * Ensure the Internal file/metadata configuration sub-tab exists, creating it from the
+     * attack panel's configuration UI if needed.
+     */
+    private void ensureFileConfigTab() {
+        if (attackPanel == null) {
+            return;
+        }
+        if (fileConfigPanel == null) {
+            fileConfigPanel = attackPanel.getFileConfigPanel();
+            addClosableSubTab("Internal files / Metadata", fileConfigPanel, SubTabType.FILE_CONFIG);
+        }
+    }
+
+    /**
+     * Open the Internal file/metadata configuration tab for the current target selected
+     * in the Attacks UI.
+     */
+    public void openFileConfigForCurrentTarget() {
+        if (attackPanel == null) {
+            return;
+        }
+        ensureFileConfigTab();
+        attackPanel.showFileConfigForCurrentTarget();
+        if (fileConfigPanel != null) {
+            tabbedPane.setSelectedComponent(fileConfigPanel);
+        }
+    }
+
+    /**
+     * Open the Internal/XSPA configuration tab for the current target selected
+     * in the Attacks UI.
+     */
+    public void openInternalConfigForCurrentTarget() {
+        if (attackPanel == null) {
+            return;
+        }
+        ensureInternalConfigTab();
+        attackPanel.showInternalConfigForCurrentTarget();
+        if (internalConfigPanel != null) {
+            tabbedPane.setSelectedComponent(internalConfigPanel);
+        }
+    }
+
+    /**
+     * Pull new in-scope items from Proxy HTTP history.
+     * Processes up to BATCH_SIZE items at a time in a background thread,
+     * sleeping briefly between batches to avoid UI lag.
+     */
+    private void pullNewInScope() {
+        if (scanning) {
+            return;
+        }
+        final IHttpRequestResponse[] history = callbacks.getProxyHistory();
+        if (history == null || history.length == 0) {
+            JOptionPane.showMessageDialog(this,
+                    "Proxy HTTP history is empty. Browse your target through Burp Proxy first.",
+                    "Ninja SSRF",
+                    JOptionPane.INFORMATION_MESSAGE);
+            lastProcessedHistoryIndex = 0;
+            return;
+        }
+
+        final int len = history.length;
+        if (lastProcessedHistoryIndex >= len) {
+            JOptionPane.showMessageDialog(this,
+                    "No new HTTP history entries since last pull.",
+                    "Ninja SSRF",
+                    JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+
+        scanning = true;
+        pullButton.setEnabled(false);
+
+        new Thread(() -> {
+            int from = lastProcessedHistoryIndex;
+            int inScopeCount = 0;
+            while (from < len) {
+                int to = Math.min(from + BATCH_SIZE, len);
+                java.util.List<SSRFCandidate> batch = new java.util.ArrayList<>();
+                for (int i = from; i < to; i++) {
+                    IHttpRequestResponse item = history[i];
+                    if (item == null) continue;
+                    byte[] request = item.getRequest();
+                    if (request == null) continue;
+                    IRequestInfo info = helpers.analyzeRequest(item.getHttpService(), request);
+                    java.net.URL url = info.getUrl();
+                    if (!callbacks.isInScope(url)) {
+                        continue;
+                    }
+                    inScopeCount++;
+                    SSRFCandidate c = SSRFScanner.analyze(helpers, request, info, item);
+                    if (c != null) {
+                        String key = c.getMethod() + "|" + c.getUrl();
+                        if (seenKeys.add(key)) {
+                            batch.add(c);
+                        }
+                    }
+                }
+                if (!batch.isEmpty()) {
+                    SwingUtilities.invokeLater(() -> {
+                        int start = candidates.size();
+                        candidates.addAll(batch);
+                        if (!batch.isEmpty()) {
+                            tableModel.fireTableRowsInserted(start, candidates.size() - 1);
+                        }
+                    });
+                }
+                from = to;
+                lastProcessedHistoryIndex = from;
+                if (from >= len) break;
+                try {
+                    Thread.sleep(BATCH_DELAY_MS);
+                } catch (InterruptedException ignored) {
+                    break;
+                }
+            }
+
+            final int finalInScopeCount = inScopeCount;
+            SwingUtilities.invokeLater(() -> {
+                scanning = false;
+                pullButton.setEnabled(true);
+                if (finalInScopeCount == 0) {
+                    JOptionPane.showMessageDialog(this,
+                            "No in-scope items found in Proxy HTTP history. Add your target to scope first.",
+                            "Ninja SSRF",
+                            JOptionPane.INFORMATION_MESSAGE);
+                }
+            });
+        }).start();
+    }
+
+    private void onRowSelected() {
+        int row = table.getSelectedRow();
+        if (row < 0 || row >= candidates.size()) {
+            requestArea.setText("");
+            responseArea.setText("");
+            clearRequestHighlights();
+            return;
+        }
+        SSRFCandidate c = candidates.get(row);
+        IHttpRequestResponse msg = c.getMessageInfo();
+        if (msg != null) {
+            byte[] req = msg.getRequest();
+            byte[] res = msg.getResponse();
+            String reqText = req != null ? helpers.bytesToString(req) : "";
+            String resText = res != null ? helpers.bytesToString(res) : "";
+            requestArea.setText(reqText);
+            responseArea.setText(resText);
+            applyRequestHighlight(c);
+        } else {
+            requestArea.setText("");
+            responseArea.setText("");
+            clearRequestHighlights();
+        }
+    }
+
+    private void clearRequestHighlights() {
+        Highlighter h = requestArea.getHighlighter();
+        h.removeAllHighlights();
+    }
+
+    private void applyRequestHighlight(SSRFCandidate c) {
+        clearRequestHighlights();
+        int hs = c.getHighlightStart();
+        int he = c.getHighlightEnd();
+        if (hs < 0 || he <= hs) {
+            return;
+        }
+        Highlighter h = requestArea.getHighlighter();
+        Highlighter.HighlightPainter painter =
+                c.getDetectionType() == SSRFCandidate.DetectionType.URL_PARAM
+                        ? urlHighlightPainter
+                        : bodyHighlightPainter;
+        try {
+            h.addHighlight(hs, he, painter);
+            requestArea.setCaretPosition(hs);
+        } catch (BadLocationException ignored) {
+            // ignore bad offsets
+        }
+    }
+
+    private void removeSelected() {
+        int row = table.getSelectedRow();
+        if (row < 0 || row >= candidates.size()) return;
+        SSRFCandidate c = candidates.get(row);
+        seenKeys.remove(c.getMethod() + "|" + c.getUrl());
+        candidates.remove(row);
+        tableModel.fireTableRowsDeleted(row, row);
+        requestArea.setText("");
+        responseArea.setText("");
+        clearRequestHighlights();
+    }
+
+    private void clearAll() {
+        int n = candidates.size();
+        candidates.clear();
+        seenKeys.clear();
+        if (n > 0) {
+            tableModel.fireTableRowsDeleted(0, n - 1);
+        }
+        requestArea.setText("");
+        responseArea.setText("");
+        clearRequestHighlights();
+    }
+
+    @Override
+    public String getTabCaption() {
+        return "Ninja SSRF";
+    }
+
+    @Override
+    public Component getUiComponent() {
+        return this;
+    }
+
+    /**
+     * Add a sub-tab (anything except the primary Analysis tab) with a small "X" close button.
+     */
+    private void addClosableSubTab(String title, JComponent component, SubTabType type) {
+        tabbedPane.addTab(title, component);
+        int index = tabbedPane.indexOfComponent(component);
+        if (index <= 0) {
+            // Never make the Analysis tab closable
+            return;
+        }
+
+        JPanel tabHeader = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        tabHeader.setOpaque(false);
+        JLabel lbl = new JLabel(title);
+        JButton closeBtn = new JButton("x");
+        closeBtn.setMargin(new Insets(0, 4, 0, 4));
+        closeBtn.setBorder(BorderFactory.createEmptyBorder());
+        closeBtn.setFocusable(false);
+        closeBtn.addActionListener(e -> {
+            switch (type) {
+                case ATTACK:
+                    closeAttackTab();
+                    break;
+                case EXPLOITER:
+                    closeExploiterTab();
+                    break;
+                case INTERNAL_CONFIG:
+                    closeInternalConfigTab();
+                    break;
+                case DOS_CONFIG:
+                    closeDosConfigTab();
+                    break;
+                case FILE_CONFIG:
+                    closeFileConfigTab();
+                    break;
+                default:
+                    break;
+            }
+        });
+        tabHeader.add(lbl);
+        tabHeader.add(closeBtn);
+        tabbedPane.setTabComponentAt(index, tabHeader);
+    }
+
+    private static class CandidatesTableModel extends AbstractTableModel {
+        private static final String[] COLUMNS = { "#", "Method", "URL", "Detection", "Param" };
+        private final List<SSRFCandidate> list;
+
+        CandidatesTableModel(List<SSRFCandidate> list) {
+            this.list = list;
+        }
+
+        @Override
+        public int getRowCount() {
+            return list.size();
+        }
+
+        @Override
+        public int getColumnCount() {
+            return COLUMNS.length;
+        }
+
+        @Override
+        public String getColumnName(int col) {
+            return COLUMNS[col];
+        }
+
+        @Override
+        public Object getValueAt(int row, int col) {
+            SSRFCandidate c = list.get(row);
+            switch (col) {
+                case 0: return row + 1;
+                case 1: return c.getMethod();
+                case 2: return c.getUrl();
+                case 3: return c.getDetectionType();
+                case 4: return c.getParamName();
+                default: return "";
+            }
+        }
+    }
+
+    private static class DetectionTypeRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                                                       boolean isSelected, boolean hasFocus, int row, int col) {
+            Component c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, col);
+            if (value instanceof SSRFCandidate.DetectionType) {
+                SSRFCandidate.DetectionType dt = (SSRFCandidate.DetectionType) value;
+                setText(dt.getLabel());
+                if (!isSelected) {
+                    setBackground(dt == SSRFCandidate.DetectionType.URL_PARAM ? URL_PARAM_COLOR : BODY_PARAM_COLOR);
+                }
+            }
+            return c;
+        }
+    }
+}
