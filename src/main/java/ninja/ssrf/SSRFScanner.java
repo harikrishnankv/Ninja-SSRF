@@ -9,6 +9,7 @@ import java.net.URL;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -48,9 +49,84 @@ public final class SSRFScanner {
 
     private SSRFScanner() {}
 
+    private static boolean valueHasUrlScheme(String lowerValue) {
+        return lowerValue.contains("http://") || lowerValue.contains("https://")
+                || lowerValue.contains("ftp://") || lowerValue.contains("file://")
+                || lowerValue.contains("gopher://") || lowerValue.contains("dict://")
+                || lowerValue.contains("ws://") || lowerValue.contains("wss://");
+    }
+
+    private static boolean isBodyLikeParam(byte paramType) {
+        return paramType == IParameter.PARAM_BODY
+                || paramType == IParameter.PARAM_JSON
+                || paramType == IParameter.PARAM_XML
+                || paramType == IParameter.PARAM_XML_ATTR
+                || paramType == IParameter.PARAM_MULTIPART_ATTR;
+    }
+
+    private static SSRFCandidate candidateFromParameter(String method, String urlString, IParameter param,
+            IHttpRequestResponse messageInfo, SSRFCandidate.DetectionType type) {
+        String name = param.getName();
+        if (name == null) name = "";
+        String value = param.getValue();
+        if (value == null) value = "";
+        int hs = param.getValueStart();
+        int he = param.getValueEnd();
+        return new SSRFCandidate(method, urlString, type, name, messageInfo, hs, he, value);
+    }
+
+    /**
+     * First header whose value looks URL-like. Highlights the header value portion in the raw request.
+     */
+    private static SSRFCandidate analyzeHeaders(IExtensionHelpers helpers, byte[] request,
+            IRequestInfo requestInfo, IHttpRequestResponse messageInfo, String method, String urlString) {
+        List<String> headers = requestInfo.getHeaders();
+        if (headers == null || headers.size() <= 1) {
+            return null;
+        }
+        String reqText = helpers.bytesToString(request);
+        int headerStartOffset = reqText.indexOf("\r\n");
+        if (headerStartOffset < 0) {
+            return null;
+        }
+        headerStartOffset += 2;
+
+        for (int i = 1; i < headers.size(); i++) {
+            String line = headers.get(i);
+            int colon = line.indexOf(':');
+            if (colon <= 0) {
+                continue;
+            }
+            String hName = line.substring(0, colon).trim();
+            String hVal = line.substring(colon + 1).trim();
+            if (hName.isEmpty()) {
+                continue;
+            }
+            String lowerVal = hVal.toLowerCase(Locale.ROOT);
+            if (!valueHasUrlScheme(lowerVal)) {
+                continue;
+            }
+
+            int lineStart = reqText.indexOf(line, headerStartOffset);
+            if (lineStart < 0) {
+                continue;
+            }
+            int valueStartInLine = line.indexOf(':') + 1;
+            while (valueStartInLine < line.length() && line.charAt(valueStartInLine) == ' ') {
+                valueStartInLine++;
+            }
+            int hs = lineStart + valueStartInLine;
+            int he = lineStart + line.length();
+            return new SSRFCandidate(method, urlString, SSRFCandidate.DetectionType.HEADER,
+                    hName, messageInfo, hs, he, hVal);
+        }
+        return null;
+    }
+
     /**
      * Analyze one request. Returns an SSRF candidate if the request looks SSRF-relevant, else null.
      * The provided requestInfo and request must correspond to messageInfo.getRequest().
+     * Order: URL params, body-like params, cookies, URL-like header values, then raw body schemes.
      */
     public static SSRFCandidate analyze(IExtensionHelpers helpers, byte[] request, IRequestInfo requestInfo,
                                      IHttpRequestResponse messageInfo) {
@@ -65,29 +141,51 @@ public final class SSRFScanner {
         List<IParameter> parameters = requestInfo.getParameters();
         if (parameters != null) {
             for (IParameter param : parameters) {
-                String name = param.getName();
-                String value = param.getValue();
-                if (name == null) name = "";
-                if (value == null) value = "";
-
-                boolean nameMatch = SSRF_PARAM_NAMES.contains(name.toLowerCase());
-
-                // Value-based detection: look for any URL-like scheme, not just http/https.
-                String lowerValue = value.toLowerCase();
-                boolean valueHasUrl = lowerValue.contains("http://") || lowerValue.contains("https://")
-                        || lowerValue.contains("ftp://") || lowerValue.contains("file://")
-                        || lowerValue.contains("gopher://") || lowerValue.contains("dict://")
-                        || lowerValue.contains("ws://") || lowerValue.contains("wss://");
-
-                if (nameMatch || valueHasUrl) {
-                    SSRFCandidate.DetectionType type = (param.getType() == IParameter.PARAM_URL)
-                            ? SSRFCandidate.DetectionType.URL_PARAM
-                            : SSRFCandidate.DetectionType.BODY_PARAM;
-                    int hs = param.getValueStart();
-                    int he = param.getValueEnd();
-                    return new SSRFCandidate(method, urlString, type, name, messageInfo, hs, he);
+                if (param.getType() != IParameter.PARAM_URL) {
+                    continue;
+                }
+                SSRFCandidate c = matchParameter(method, urlString, param, messageInfo,
+                        SSRFCandidate.DetectionType.URL_PARAM);
+                if (c != null) {
+                    return c;
                 }
             }
+            for (IParameter param : parameters) {
+                if (!isBodyLikeParam(param.getType())) {
+                    continue;
+                }
+                SSRFCandidate c = matchParameter(method, urlString, param, messageInfo,
+                        SSRFCandidate.DetectionType.BODY_PARAM);
+                if (c != null) {
+                    return c;
+                }
+            }
+            for (IParameter param : parameters) {
+                if (param.getType() != IParameter.PARAM_COOKIE) {
+                    continue;
+                }
+                SSRFCandidate c = matchParameter(method, urlString, param, messageInfo,
+                        SSRFCandidate.DetectionType.COOKIE);
+                if (c != null) {
+                    return c;
+                }
+            }
+            for (IParameter param : parameters) {
+                byte t = param.getType();
+                if (t == IParameter.PARAM_URL || t == IParameter.PARAM_COOKIE || isBodyLikeParam(t)) {
+                    continue;
+                }
+                SSRFCandidate c = matchParameter(method, urlString, param, messageInfo,
+                        SSRFCandidate.DetectionType.BODY_PARAM);
+                if (c != null) {
+                    return c;
+                }
+            }
+        }
+
+        SSRFCandidate headerHit = analyzeHeaders(helpers, request, requestInfo, messageInfo, method, urlString);
+        if (headerHit != null) {
+            return headerHit;
         }
 
         int bodyOffset = requestInfo.getBodyOffset();
@@ -101,7 +199,6 @@ public final class SSRFScanner {
             for (byte[] marker : BODY_SCHEME_MARKERS) {
                 int hit = helpers.indexOf(request, marker, false, bodyOffset, to);
                 if (hit >= 0 && (firstHit == -1 || hit < firstHit)) {
-                    // Find end of the URL-ish token
                     int end = hit;
                     while (end < to) {
                         byte b = request[end];
@@ -113,11 +210,30 @@ public final class SSRFScanner {
                 }
             }
             if (firstHit >= 0) {
-                return new SSRFCandidate(method, urlString, SSRFCandidate.DetectionType.BODY_PARAM,
-                        "(body)", messageInfo, firstHit, firstEnd);
+                String rawToken = helpers.bytesToString(
+                        Arrays.copyOfRange(request, firstHit, firstEnd));
+                return new SSRFCandidate(method, urlString, SSRFCandidate.DetectionType.BODY_SCHEME,
+                        "(body)", messageInfo, firstHit, firstEnd, rawToken);
             }
         }
 
+        return null;
+    }
+
+    private static SSRFCandidate matchParameter(String method, String urlString, IParameter param,
+            IHttpRequestResponse messageInfo, SSRFCandidate.DetectionType type) {
+        String name = param.getName();
+        String value = param.getValue();
+        if (name == null) name = "";
+        if (value == null) value = "";
+
+        boolean nameMatch = SSRF_PARAM_NAMES.contains(name.toLowerCase(Locale.ROOT));
+        String lowerValue = value.toLowerCase(Locale.ROOT);
+        boolean valueHasUrl = valueHasUrlScheme(lowerValue);
+
+        if (nameMatch || valueHasUrl) {
+            return candidateFromParameter(method, urlString, param, messageInfo, type);
+        }
         return null;
     }
 }

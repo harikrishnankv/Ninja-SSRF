@@ -1,0 +1,20 @@
+---
+description: Update CHANGES.md and use clear commits for Ninja-SSRF collaborators
+alwaysApply: true
+---
+
+# Change log and collaboration (Ninja-SSRF)
+
+Whenever you finish a **meaningful** change (features, fixes, behavior changes, new files, dependency updates), do **both**:
+
+1. **Update `CHANGES.md`** at the repo root **before or in the same work** as commit/push.
+   - Add the **newest line at the top** (below the instruction header and `---` separator).
+   - **Exact format:** `YYYY-MM-DD - Name - Short plain-language summary of what changed`
+   - **Name:** the contributor’s real or GitHub name (e.g. Jackson, Harikrishnan), not a model name.
+   - One line per logical change set; merge tiny typo-only edits into the same line if same day.
+
+2. **Git commits:** subject + body when useful; describe *what* and *why*, not vague text like `fix` or `update`.
+
+If the user only asked for a trivial one-line fix, still add a **short** `CHANGES.md` line when behavior or UX changes.
+
+**Do not** skip `CHANGES.md` for substantive work just because the user did not repeat this instruction—the rule applies for everyone who clones/pulls this repo (including collaborators).
