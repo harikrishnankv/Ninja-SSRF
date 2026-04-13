@@ -56,6 +56,30 @@ public final class SSRFScanner {
                 || lowerValue.contains("ws://") || lowerValue.contains("wss://");
     }
 
+    /**
+     * Burp may expose parameter values still encoded in some flows.
+     * Decode a couple of rounds so http%3A%2F%2F... and double-encoded variants are detected.
+     */
+    private static boolean valueHasUrlSchemeMaybeEncoded(IExtensionHelpers helpers, String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+
+        String current = value;
+        for (int i = 0; i < 3; i++) {
+            String lower = current.toLowerCase(Locale.ROOT);
+            if (valueHasUrlScheme(lower)) {
+                return true;
+            }
+            String decoded = helpers.urlDecode(current);
+            if (decoded == null || decoded.equals(current)) {
+                break;
+            }
+            current = decoded;
+        }
+        return false;
+    }
+
     private static boolean isBodyLikeParam(byte paramType) {
         return paramType == IParameter.PARAM_BODY
                 || paramType == IParameter.PARAM_JSON
@@ -144,7 +168,7 @@ public final class SSRFScanner {
                 if (param.getType() != IParameter.PARAM_URL) {
                     continue;
                 }
-                SSRFCandidate c = matchParameter(method, urlString, param, messageInfo,
+                SSRFCandidate c = matchParameter(helpers, method, urlString, param, messageInfo,
                         SSRFCandidate.DetectionType.URL_PARAM);
                 if (c != null) {
                     return c;
@@ -154,7 +178,7 @@ public final class SSRFScanner {
                 if (!isBodyLikeParam(param.getType())) {
                     continue;
                 }
-                SSRFCandidate c = matchParameter(method, urlString, param, messageInfo,
+                SSRFCandidate c = matchParameter(helpers, method, urlString, param, messageInfo,
                         SSRFCandidate.DetectionType.BODY_PARAM);
                 if (c != null) {
                     return c;
@@ -164,7 +188,7 @@ public final class SSRFScanner {
                 if (param.getType() != IParameter.PARAM_COOKIE) {
                     continue;
                 }
-                SSRFCandidate c = matchParameter(method, urlString, param, messageInfo,
+                SSRFCandidate c = matchParameter(helpers, method, urlString, param, messageInfo,
                         SSRFCandidate.DetectionType.COOKIE);
                 if (c != null) {
                     return c;
@@ -175,7 +199,7 @@ public final class SSRFScanner {
                 if (t == IParameter.PARAM_URL || t == IParameter.PARAM_COOKIE || isBodyLikeParam(t)) {
                     continue;
                 }
-                SSRFCandidate c = matchParameter(method, urlString, param, messageInfo,
+                SSRFCandidate c = matchParameter(helpers, method, urlString, param, messageInfo,
                         SSRFCandidate.DetectionType.BODY_PARAM);
                 if (c != null) {
                     return c;
@@ -220,7 +244,7 @@ public final class SSRFScanner {
         return null;
     }
 
-    private static SSRFCandidate matchParameter(String method, String urlString, IParameter param,
+    private static SSRFCandidate matchParameter(IExtensionHelpers helpers, String method, String urlString, IParameter param,
             IHttpRequestResponse messageInfo, SSRFCandidate.DetectionType type) {
         String name = param.getName();
         String value = param.getValue();
@@ -228,8 +252,7 @@ public final class SSRFScanner {
         if (value == null) value = "";
 
         boolean nameMatch = SSRF_PARAM_NAMES.contains(name.toLowerCase(Locale.ROOT));
-        String lowerValue = value.toLowerCase(Locale.ROOT);
-        boolean valueHasUrl = valueHasUrlScheme(lowerValue);
+        boolean valueHasUrl = valueHasUrlSchemeMaybeEncoded(helpers, value);
 
         if (nameMatch || valueHasUrl) {
             return candidateFromParameter(method, urlString, param, messageInfo, type);

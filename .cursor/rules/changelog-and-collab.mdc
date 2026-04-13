@@ -15,6 +15,8 @@ Whenever you finish a **meaningful** change (features, fixes, behavior changes, 
 
 2. **Git commits:** subject + body when useful; describe *what* and *why*, not vague text like `fix` or `update`.
 
+3. **Build artifact:** After Java/source changes that affect the extension, run **`./gradlew jar`** (not `compileJava` alone). The `jar` task copies **`Ninja_SSRF-<version>.jar`** to the **repository parent directory** (one level above `Ninja-SSRF/`), which is where Burp should load it from.
+
 If the user only asked for a trivial one-line fix, still add a **short** `CHANGES.md` line when behavior or UX changes.
 
 **Do not** skip `CHANGES.md` for substantive work just because the user did not repeat this instruction—the rule applies for everyone who clones/pulls this repo (including collaborators).

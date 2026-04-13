@@ -6,6 +6,60 @@ Newest entries at the top. Use this format (one line per change set):
 
 ---
 
+2026-04-10 - Jackson - Decouple normal redirect and r3dir SSRF flows: removed direct Google baseline gating from r3dir controls so external normal redirects remain separate testcases.
+
+2026-04-10 - Jackson - Redirect SSRF gating improved: Auto Exploit now first verifies direct external URL acceptance via `https://www.google.com/` per parameter, then runs r3dir control checks before internal r3dir payloads.
+
+2026-04-10 - Jackson - Redirect SSRF flow now validates external r3dir controls (Google/Bing) per parameter before running internal-target r3dir payloads; payload set updated to include controls first by mode.
+
+2026-04-10 - Jackson - Replace redirect fallback payload from `http://example.com/redirect` to working redirector `https://302.r3dir.me/--to/?url=http://example.com/` for practical Auto Exploit redirect testing.
+
+2026-04-10 - Jackson - Fix redirect false positives in DetectionEngine: REDIRECT category now requires redirect evidence (3xx/Location/chain/final internal URL) and no longer falls through to generic HTTP-200 success.
+
+2026-04-10 - Jackson - CommonPortScan AGGRESSIVE mode tuned for speed: scan top 10,000 common ports and dispatch in 1,000-port batches per second.
+
+2026-04-10 - Jackson - CommonPortScan AGGRESSIVE mode now scans the full TCP range (1..65535) instead of top-1000 common ports.
+
+2026-04-10 - Jackson - CommonPortScan: treat wrapper protocol-mismatch banners (e.g. BadStatusLine with SSH-2.0) as OPEN_HIGH before closed-network regex classification.
+
+2026-04-10 - Jackson - Auto Exploit logs now show redirect-trace runtime details (hop count, internal/metadata hop flags, chain summary) even when no exploit result is added.
+
+2026-04-10 - Jackson - Auto Exploit redirect SSRF upgrade: mode-based redirect testcases (QUICK/BALANCED/AGGRESSIVE) plus redirect-chain tracing (up to mode hop limit) with internal-hop evidence appended to results.
+
+2026-04-10 - Jackson - Add cloud provider-aware metadata probing in SSRFExploitationEngine (GCP Metadata-Flavor, Azure Metadata:true) with best-result selection and probe-tagged evidence, including DNS-rebind metadata follow-ups.
+
+2026-04-10 - Jackson - Harden cloud metadata detection to avoid reflection false positives: require provider indicators, add endpoint-reflection guard, and stop METADATA category from falling through to generic HTTP-200 success.
+
+2026-04-10 - Jackson - CommonPortScan: uniform-body timing-gap oracle (bimodal control RTT → middle band OPEN) before skeleton match; median timing on retries.
+
+2026-04-10 - Jackson - CommonPortScan: tiered body regex (CLOSED_NETWORK vs FILTERED_TIMEOUT vs POLICY_VALIDATION + BLOCKED_OR_POLICY); contextual 502/503/504 and Go dial-tcp split.
+
+2026-04-10 - Jackson - CommonPortScan: expand wrapped-connection error regex (runtime/library tokens) and add closed-control skeleton template match before open heuristics.
+
+2026-04-10 - Jackson - CommonPortScan: treat app-layer "could not connect" / "unable to connect" messages as CLOSED to fix false open ports (e.g. stock check SSRF labs).
+
+2026-04-10 - Jackson - Document workflow: run `./gradlew jar` after code changes; `jar` copies the extension JAR to the repo parent directory (Gradle `doLast`).
+
+2026-04-10 - Jackson - Fix Auto Exploiter parameter detection to recognize URL-encoded and double-encoded URL values in ExploitParamParser.
+
+2026-04-10 - Jackson - Improve SSRFScanner parameter detection for URL-encoded and double-encoded URL values (e.g. http%3A%2F%2F...).
+
+2026-04-10 - Jackson - Remove DNS_ERROR category from CommonPortScan; keep explicit CLOSED and FILTERED timeout classification.
+
+2026-04-02 - Jackson - Add explicit per-port detection outcome logs in CommonPortScan (including CLOSED/FILTERED_TIMEOUT/DNS_ERROR and retry outcomes).
+
+2026-04-02 - Jackson - Add explicit CLOSED/FILTERED/DNS regex pre-classifier in CommonPortScan to reduce false positives from wrapped error responses.
+
+2026-04-02 - Jackson - Replace Auto Exploit CommonPortScan with priority-based open/closed logic using closed-port consensus baseline and retry confirmation.
+
+2026-04-02 - Jackson - Remove extra `IBurpExtender` scan classes so Burp loads only `ninja.ssrf.BurpExtender` and shows Ninja SSRF GUI tab reliably.
+
+2026-04-02 - Jackson - Disable separate XSPA active-scanner registration; keep port detection confined to Auto Exploit SSRF module.
+
+2026-04-02 - Jackson - Add XSPA / local port scanner oracle active scan check using closed-port timing baseline.
+
+2026-04-02 - Jackson - Rewrite common port scan open/closed/filtered detection using closed controls baseline + retry consistency + dominant-cluster suppression.
+
 2026-03-21 - Harikrishnan - `SortableTableHelper.newViewRowNumberRenderer`: override `setValue` so `#` cells stay 1..n by view row (model holds sort keys like `Long`); Analysis sorter listener `invokeLater` + `revalidate`.
 
 2026-03-21 - Harikrishnan - Analysis table: `#` column sortable by `insertionOrder` (default newest first); removed extra hidden column; cells still show 1..n by view row.
