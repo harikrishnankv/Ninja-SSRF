@@ -252,7 +252,7 @@ public final class OpenRedirectPayloads {
         out.add("https://" + h + "%2f%2e%2e%2f");
         out.add("https:%2f%2f" + h);
         out.add("https://%2f%2f" + h);
-        out.add("//" + h + "%00.example.com");
+        out.add("//" + h + "%00.www.google.com");
         out.add("////" + h + "//");
         out.add("https://" + h + "%09");
         out.add("https://" + h + "%0d%0a");
@@ -285,14 +285,14 @@ public final class OpenRedirectPayloads {
         // Nested absolute URL in path (path-based redirects)
         out.add("http://notused.invalid/http://" + h + "/");
         out.add("https://cdn.example/http://" + h + "/");
-        out.add("https://example.com/redirect/http://" + h + "/");
+        out.add("https://www.google.com/redirect/http://" + h + "/");
         // Second URL introduced via ? (browser normalization quirks)
         out.add("?https://" + h + "/");
         out.add("?//" + h + "/");
-        out.add("https://example.com?https://" + h + "/");
+        out.add("https://www.google.com?https://" + h + "/");
         // Folder segment resembling a host
-        out.add("https://example.com/folder/" + h);
-        out.add("https://example.com/folder/" + h + "/next");
+        out.add("https://www.google.com/folder/" + h);
+        out.add("https://www.google.com/folder/" + h + "/next");
 
         return dedupePreserveOrder(out);
     }

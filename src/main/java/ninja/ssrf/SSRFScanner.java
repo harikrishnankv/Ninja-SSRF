@@ -28,7 +28,7 @@ public final class SSRFScanner {
             "redirect_uri", "redirect_url", "return_url", "returnurl", "return_uri",
             "callback", "continue", "out",
             "view", "file", "document", "document_url", "folder", "root", "doc", "img", "load",
-            "domain", "site", "address", "page", "feed", "avatar", "logo", "webhook",
+            "domain", "site", "address", "page", "feed", "avatar", "logo", "webhook", "jwksuri", "jwks_uri",
             "import_url",
             // Sometimes applications use very generic names or even scheme-looking names
             "http", "https", "ftp", "gopher", "dict", "ws",

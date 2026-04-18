@@ -3,6 +3,7 @@ package ninja.ssrf;
 import burp.IBurpExtenderCallbacks;
 import burp.IExtensionHelpers;
 import burp.IHttpRequestResponse;
+import burp.IHttpService;
 import burp.ITab;
 import burp.IParameter;
 import burp.IRequestInfo;
@@ -30,9 +31,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.io.BufferedReader;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -103,6 +106,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private DosAttackTableModel dosAttackTableModel;
     private JTextArea dosAttackRequestArea;
     private JTextArea dosAttackResponseArea;
+    private IHttpService dosAttackService;
     private volatile boolean dosStopRequested = false;
     private ExecutorService dosExecutor;
 
@@ -115,8 +119,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private JComboBox<String> fileTargetsSortCombo;
     private JCheckBox fileTryAllCheck;
     private JTextField fileCustomTargetField;
-    private JSpinner fileThreadsSpinner;
-    private JSpinner fileMaxRequestsSpinner;
+    private static final int FILE_METADATA_ATTACK_THREADS = 10;
+    private static final int FILE_METADATA_ATTACK_MAX_REQUESTS = 200;
     private JDialog fileAttackDialog;
     private JTable fileAttackTable;
     private FileAttackTableModel fileAttackTableModel;
@@ -142,10 +146,12 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private JTextArea openRedirectResponseArea;
     private volatile boolean openRedirectStopRequested;
     private ExecutorService openRedirectExecutor;
+    /** DoS stop: allow in-flight requests to finish before forced interruption. */
+    private static final long DOS_GRACEFUL_STOP_WAIT_MS = 2500L;
     // Which attack type is currently active in the Attacks tab toolbar
     private AttackMode activeAttackMode = AttackMode.ALL;
     private enum AttackMode {
-        ALL, INTERNAL_PORTS, DOS_HEAVY, FILE_METADATA, OPEN_REDIRECT
+        ALL, INTERNAL_PORTS, DOS_HEAVY, FILE_METADATA, OPEN_REDIRECT, AUTO_EXPLOIT
     }
     /**
      * When true (e.g. opened from Extensions → Ninja SSRF), hide attack config buttons until
@@ -157,6 +163,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private JButton dosConfigButton;
     private JButton fileConfigButton;
     private JButton openRedirectConfigButton;
+    private JButton autoExploitButton;
     /** Holds internal / DoS / file / open-redirect config buttons; whole panel hidden until params when deferred. */
     private JPanel attackConfigBar;
     private JTextField portStartField;
@@ -167,6 +174,13 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
     private volatile boolean scanRunning = false;
     private volatile boolean stopRequested = false;
     private ExecutorService scanExecutor;
+
+    /**
+     * Above this many ports, skip per-probe attack log lines, attack table rows, and per-sort
+     * during the scan (major Burp UI lag otherwise). Open/suspicious ports are re-probed once
+     * at the end to populate the attack table.
+     */
+    private static final int PORT_SCAN_HEAVY_THRESHOLD = 768;
 
     // Common ports to service names for nicer results display
     private static final Map<Integer, String> COMMON_PORT_SERVICES = new HashMap<>();
@@ -206,6 +220,39 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         COMMON_PORT_SERVICES.put(9080, "HTTP-alt");
     }
 
+    /**
+     * Burp / FlatLAF often shows {@link JLabel} HTML as raw tags; {@link JEditorPane} renders reliably.
+     */
+    private static JComponent burpFriendlyHtmlHint(int widthPx, String innerHtml) {
+        String doc = "<html><head></head><body style='margin:0;padding:0;width:" + widthPx
+                + "px;font-family:Dialog;font-size:12px;'>" + innerHtml + "</body></html>";
+        JEditorPane pane = new JEditorPane("text/html", doc);
+        pane.setEditable(false);
+        pane.setOpaque(false);
+        pane.setFocusable(false);
+        pane.putClientProperty(JEditorPane.HONOR_DISPLAY_PROPERTIES, Boolean.TRUE);
+        pane.setBorder(BorderFactory.createEmptyBorder(0, 0, 6, 0));
+        return pane;
+    }
+
+    /** Parse {@code HTTP/1.x 123} from raw bytes when {@code analyzeResponse} fails or returns no code. */
+    private static int parseHttpStatusLine(byte[] responseBytes, IExtensionHelpers helpers) {
+        if (responseBytes == null || responseBytes.length == 0) {
+            return -1;
+        }
+        int n = Math.min(responseBytes.length, 512);
+        String head = helpers.bytesToString(java.util.Arrays.copyOf(responseBytes, n));
+        Matcher m = Pattern.compile("(?m)^HTTP/[\\d.]+\\s+(\\d{3})\\b").matcher(head);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
     public NinjaSSRFAttackTab(IBurpExtenderCallbacks callbacks) {
         this.callbacks = callbacks;
         this.helpers = callbacks.getHelpers();
@@ -219,6 +266,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         targetCombo.addActionListener(e -> onTargetChanged());
         top.add(lbl, BorderLayout.WEST);
         top.add(targetCombo, BorderLayout.CENTER);
+        JButton downloadAttackLogBtn = new JButton("Download attack log...");
+        downloadAttackLogBtn.addActionListener(e -> downloadAttackDebugLog());
         JButton closeTabBtn = new JButton("Close");
         closeTabBtn.addActionListener(e -> {
             java.awt.Component parent = SwingUtilities.getAncestorOfClass(NinjaSSRFTab.class, this);
@@ -226,7 +275,10 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 ((NinjaSSRFTab) parent).closeAttackTab();
             }
         });
-        top.add(closeTabBtn, BorderLayout.EAST);
+        JPanel topRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        topRight.add(downloadAttackLogBtn);
+        topRight.add(closeTabBtn);
+        top.add(topRight, BorderLayout.EAST);
         add(top, BorderLayout.NORTH);
 
         // Request viewer
@@ -342,6 +394,15 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             }
         });
         attackConfigBar.add(openRedirectConfigButton);
+        autoExploitButton = new JButton("Run Detection Module");
+        autoExploitButton.setToolTipText("Use current target + selected Parameters to attack in SSRF Detection.");
+        autoExploitButton.addActionListener(e -> {
+            java.awt.Component parent = SwingUtilities.getAncestorOfClass(NinjaSSRFTab.class, this);
+            if (parent instanceof NinjaSSRFTab) {
+                ((NinjaSSRFTab) parent).openAutoExploitForCurrentTargetFromParamSelector();
+            }
+        });
+        attackConfigBar.add(autoExploitButton);
         updateAttackToolbarVisibility();
         add(attackConfigBar, BorderLayout.SOUTH);
     }
@@ -380,9 +441,14 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         updateAttackToolbarVisibility();
     }
 
+    public void setActiveAttackModeAutoExploit() {
+        this.activeAttackMode = AttackMode.AUTO_EXPLOIT;
+        updateAttackToolbarVisibility();
+    }
+
     private void updateAttackToolbarVisibility() {
         if (internalConfigButton == null || dosConfigButton == null || fileConfigButton == null
-                || openRedirectConfigButton == null || attackConfigBar == null) {
+                || openRedirectConfigButton == null || autoExploitButton == null || attackConfigBar == null) {
             return;
         }
         if (hideAttackToolbarUntilParamsAdded && attackParamsModel.getRowCount() == 0) {
@@ -396,24 +462,35 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 dosConfigButton.setVisible(false);
                 fileConfigButton.setVisible(false);
                 openRedirectConfigButton.setVisible(false);
+                autoExploitButton.setVisible(false);
                 break;
             case DOS_HEAVY:
                 internalConfigButton.setVisible(false);
                 dosConfigButton.setVisible(true);
                 fileConfigButton.setVisible(false);
                 openRedirectConfigButton.setVisible(false);
+                autoExploitButton.setVisible(false);
                 break;
             case FILE_METADATA:
                 internalConfigButton.setVisible(false);
                 dosConfigButton.setVisible(false);
                 fileConfigButton.setVisible(true);
                 openRedirectConfigButton.setVisible(false);
+                autoExploitButton.setVisible(false);
                 break;
             case OPEN_REDIRECT:
                 internalConfigButton.setVisible(false);
                 dosConfigButton.setVisible(false);
                 fileConfigButton.setVisible(false);
                 openRedirectConfigButton.setVisible(true);
+                autoExploitButton.setVisible(false);
+                break;
+            case AUTO_EXPLOIT:
+                internalConfigButton.setVisible(false);
+                dosConfigButton.setVisible(false);
+                fileConfigButton.setVisible(false);
+                openRedirectConfigButton.setVisible(false);
+                autoExploitButton.setVisible(true);
                 break;
             case ALL:
             default:
@@ -421,8 +498,36 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 dosConfigButton.setVisible(true);
                 fileConfigButton.setVisible(true);
                 openRedirectConfigButton.setVisible(true);
+                autoExploitButton.setVisible(true);
                 break;
         }
+    }
+
+    /** Current target request selected in this Param selector tab. */
+    public IHttpRequestResponse getCurrentTargetMessageForAutoExploit() {
+        int idx = targetCombo.getSelectedIndex();
+        if (idx < 0 || idx >= targets.size()) {
+            return null;
+        }
+        return targets.get(idx).getMessageInfo();
+    }
+
+    /**
+     * Selected "Parameters to attack" rows for the current target as key strings: {@code name + "\0" + location}.
+     */
+    public List<String> getCurrentTargetAttackParamKeysForAutoExploit() {
+        int idx = targetCombo.getSelectedIndex();
+        if (idx < 0) {
+            return new ArrayList<>();
+        }
+        int targetNum = idx + 1;
+        List<String> keys = new ArrayList<>();
+        for (AttackParam ap : attackParamsModel.rows) {
+            if (ap.targetIndex == targetNum && ap.name != null && ap.location != null) {
+                keys.add(ap.name + "\0" + ap.location);
+            }
+        }
+        return keys;
     }
 
     /**
@@ -988,6 +1093,28 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         }
     }
 
+    /** One row for the attack table after a heavy port scan (re-probe of open/suspicious ports only). */
+    private static final class PortAttackRecord {
+        final int port;
+        final String url;
+        final int status;
+        final long elapsedMs;
+        final int length;
+        final byte[] request;
+        final byte[] response;
+
+        PortAttackRecord(int port, String url, int status, long elapsedMs, int length,
+                         byte[] request, byte[] response) {
+            this.port = port;
+            this.url = url;
+            this.status = status;
+            this.elapsedMs = elapsedMs;
+            this.length = length;
+            this.request = request;
+            this.response = response;
+        }
+    }
+
     private static class AttackTableModel extends AbstractTableModel {
         private final String[] cols = {"#", "Port", "Status", "Time (ms)", "Length", "URL"};
         private final java.util.List<AttackRow> rows = new java.util.ArrayList<>();
@@ -1411,8 +1538,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         gc.gridwidth = 2;
         gc.weightx = 1.0;
         gc.fill = GridBagConstraints.HORIZONTAL;
-        JLabel dosHint = new JLabel("<html><div style='width:560px'>Uses the <b>first</b> row in <b>Parameters to attack</b> (Param selector tab). "
-                + "Type or pick a heavy file URL <b>plain</b> (not pre–URL-encoded); URL query values are encoded when each request is sent.</div></html>");
+        JComponent dosHint = burpFriendlyHtmlHint(560,
+                "Uses the <b>first</b> row in <b>Parameters to attack</b> (Param selector tab). "
+                        + "Type or pick a heavy file URL <b>plain</b> (not pre–URL-encoded); URL query values are encoded when each request is sent.");
         form.add(dosHint, gc);
         gc.gridwidth = 1;
         gc.weightx = 0;
@@ -1612,6 +1740,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         rightConfig.setBorder(BorderFactory.createTitledBorder("Options"));
 
         fileTryAllCheck = new JCheckBox("Try all payloads");
+        fileTryAllCheck.setSelected(true);
         rightConfig.add(fileTryAllCheck);
         rightConfig.add(Box.createVerticalStrut(14));
 
@@ -1622,20 +1751,6 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         fileBypassCombo.addActionListener(ev -> NinjaBypassConfig.setCurrentBypass((String) fileBypassCombo.getSelectedItem()));
         bypassRow.add(fileBypassCombo);
         rightConfig.add(bypassRow);
-        rightConfig.add(Box.createVerticalStrut(14));
-
-        JPanel threadsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
-        threadsRow.add(new JLabel("Threads (max 100):"));
-        fileThreadsSpinner = new JSpinner(new SpinnerNumberModel(20, 1, 100, 1));
-        threadsRow.add(fileThreadsSpinner);
-        rightConfig.add(threadsRow);
-        rightConfig.add(Box.createVerticalStrut(10));
-
-        JPanel maxReqRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
-        maxReqRow.add(new JLabel("Max requests:"));
-        fileMaxRequestsSpinner = new JSpinner(new SpinnerNumberModel(200, 1, Integer.MAX_VALUE, 1));
-        maxReqRow.add(fileMaxRequestsSpinner);
-        rightConfig.add(maxReqRow);
         rightConfig.add(Box.createVerticalStrut(18));
 
         JButton startBtn = new JButton("Start file/metadata attack");
@@ -1646,7 +1761,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         split.setResizeWeight(0.6);
         split.setDividerLocation(420);
         root.add(split, BorderLayout.CENTER);
-        fileConfigDialog.setPreferredSize(new Dimension(720, 420));
+        fileConfigDialog.setPreferredSize(new Dimension(720, 380));
         fileConfigDialog.pack();
     }
 
@@ -1802,9 +1917,10 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         gc.gridy++;
         gc.gridx = 0;
         gc.gridwidth = 2;
-        JLabel hint = new JLabel("<html><body style='width:420px'>Add parameters in <b>Parameters to attack</b> on the Attacks tab. "
-                + "If empty, the auto-detected parameter from Analysis is used (URL/body/cookie/header).</body></html>");
-        form.add(hint, gc);
+        JComponent openRedirHint = burpFriendlyHtmlHint(420,
+                "Add parameters in <b>Parameters to attack</b> on the Attacks tab. "
+                        + "If empty, the auto-detected parameter from Analysis is used (URL/body/cookie/header).");
+        form.add(openRedirHint, gc);
 
         gc.gridy++;
         JButton startBtn = new JButton("Start open redirect scan");
@@ -2014,8 +2130,6 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         List<ScanSample> samples = Collections.synchronizedList(new ArrayList<>());
         byte[] baseReq = baseMsg.getRequest();
 
-        // 100-thread pool for very fast port enumeration (user-tunable if needed)
-        scanExecutor = Executors.newFixedThreadPool(100);
         int startPort = 1;
         int endPort = 65535;
         try {
@@ -2034,13 +2148,42 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             endPort = tmp;
         }
 
+        final int totalPorts = endPort - startPort + 1;
+        final boolean heavyPortUi = totalPorts > PORT_SCAN_HEAVY_THRESHOLD;
+        final int scanPoolSize = heavyPortUi
+                ? Math.min(32, Math.max(8, Runtime.getRuntime().availableProcessors() * 2))
+                : Math.min(100, Math.max(4, Math.min(totalPorts, 100)));
+        final int logEvery = heavyPortUi
+                ? Math.max(2000, totalPorts / 50)
+                : Math.max(1, totalPorts / 40);
+
+        IParameter origParamFixed = helpers.getRequestParameter(baseReq, paramName);
+        if (origParamFixed == null) {
+            SwingUtilities.invokeLater(() -> attackLogArea.append(
+                    "Could not find parameter '" + paramName + "' in base request.\n"));
+            synchronized (this) {
+                scanRunning = false;
+            }
+            return;
+        }
+
+        scanExecutor = Executors.newFixedThreadPool(scanPoolSize);
+
         // Open Intruder-style attack window showing each request in a table
         final int fStartPort = startPort;
         final int fEndPort = endPort;
         final String fHost = targetHost;
         final String fScheme = targetScheme;
         final String fBaseHost = baseHost;
-        SwingUtilities.invokeLater(() -> openAttackDialog(fScheme, fHost, fStartPort, fEndPort));
+        SwingUtilities.invokeLater(() -> {
+            openAttackDialog(fScheme, fHost, fStartPort, fEndPort);
+            if (heavyPortUi) {
+                attackLogArea.append("Large port range (" + totalPorts + "): UI updates throttled; "
+                        + "attack table will list open/suspicious ports only after detection.\n");
+            }
+        });
+
+        final AtomicInteger completedPorts = new AtomicInteger(0);
 
         for (int port = startPort; port <= endPort; port++) {
             final int p = port;
@@ -2049,13 +2192,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 String effectiveHost = NinjaBypassConfig.applyToHostForPort(fBaseHost, fStartPort, p);
                 String injected = targetScheme + "://" + effectiveHost + ":" + p + "/";
                 try {
-                    IParameter origParam = helpers.getRequestParameter(baseReq, paramName);
-                    if (origParam == null) {
-                        SwingUtilities.invokeLater(() -> attackLogArea.append("Could not find parameter '" + paramName + "' in base request.\n"));
-                        return;
-                    }
-                    byte[] scanReq = BurpParameterInjection.updateParameterValue(helpers, baseReq, origParam, injected,
-                            origParam.getType() == IParameter.PARAM_URL);
+                    byte[] scanReq = BurpParameterInjection.updateParameterValue(helpers, baseReq, origParamFixed, injected,
+                            origParamFixed.getType() == IParameter.PARAM_URL);
                     if (scanReq == null) {
                         SwingUtilities.invokeLater(() -> attackLogArea.append(
                                 "Could not update parameter '" + paramName + "' (unsupported type or bad offsets).\n"));
@@ -2077,11 +2215,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                             statusCode = ri.getStatusCode();
                             int bodyOff = ri.getBodyOffset();
                             bodyLen = respBytes.length - bodyOff;
-                            String bodyText = helpers.bytesToString(respBytes).substring(bodyOff);
-                            if (bodyText.length() > 512) {
-                                bodyText = bodyText.substring(0, 512);
-                            }
-                            bodyHash = Integer.toHexString(bodyText.hashCode());
+                            int sliceEnd = Math.min(respBytes.length, bodyOff + 512);
+                            bodyHash = Integer.toHexString(Arrays.hashCode(Arrays.copyOfRange(respBytes, bodyOff, sliceEnd)));
                         } catch (Exception ex) {
                             bodyHash = "ERR";
                         }
@@ -2090,20 +2225,24 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                     ScanSample sample = new ScanSample(p, statusCode, elapsedMs, bodyLen, bodyHash);
                     samples.add(sample);
 
-                    final int fStatusCode = statusCode;
-                    final long fElapsedMs = elapsedMs;
-                    final int fBodyLen = bodyLen;
-                    final int fPort = p;
-                    final String fUrl = injected;
-                    final byte[] fReq = scanReq != null ? scanReq.clone() : null;
-                    final byte[] fResp = respBytes != null ? respBytes.clone() : null;
+                    int done = completedPorts.incrementAndGet();
+                    if (done == 1 || done == totalPorts || (done % logEvery == 0)) {
+                        final int fDone = done;
+                        SwingUtilities.invokeLater(() -> attackLogArea.append(
+                                "Progress: " + fDone + "/" + totalPorts + " ports probed...\n"));
+                    }
 
-                    SwingUtilities.invokeLater(() -> {
-                        attackLogArea.append(
-                                "Port " + fPort + " -> status=" + fStatusCode +
-                                        " time=" + fElapsedMs + "ms len=" + fBodyLen + "\n");
-                        recordAttackRequest(fPort, fUrl, fStatusCode, fElapsedMs, fBodyLen, fReq, fResp);
-                    });
+                    if (!heavyPortUi) {
+                        final int fStatusCode = statusCode;
+                        final long fElapsedMs = elapsedMs;
+                        final int fBodyLen = bodyLen;
+                        final int fPort = p;
+                        final String fUrl = injected;
+                        final byte[] fReq = scanReq != null ? scanReq.clone() : null;
+                        final byte[] fResp = respBytes != null ? respBytes.clone() : null;
+                        SwingUtilities.invokeLater(() ->
+                                recordAttackRequest(fPort, fUrl, fStatusCode, fElapsedMs, fBodyLen, fReq, fResp, false));
+                    }
                 } catch (Exception ex) {
                     final String msgErr = ex.getMessage();
                     final int fPortErr = p;
@@ -2188,8 +2327,49 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 break;
         }
 
+        final List<PortAttackRecord> heavyOpenRows = new ArrayList<>();
+        if (heavyPortUi && !opens.isEmpty()) {
+            for (ScanSample s : opens) {
+                try {
+                    String effectiveHost = NinjaBypassConfig.applyToHostForPort(fBaseHost, fStartPort, s.port);
+                    String injected = fScheme + "://" + effectiveHost + ":" + s.port + "/";
+                    byte[] scanReq = BurpParameterInjection.updateParameterValue(helpers, baseReq, origParamFixed, injected,
+                            origParamFixed.getType() == IParameter.PARAM_URL);
+                    if (scanReq == null) {
+                        continue;
+                    }
+                    long startNs = System.nanoTime();
+                    IHttpRequestResponse respMsg = callbacks.makeHttpRequest(baseMsg.getHttpService(), scanReq);
+                    long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+                    int statusCode = -1;
+                    int bodyLen = 0;
+                    byte[] respBytes = null;
+                    if (respMsg != null && respMsg.getResponse() != null) {
+                        respBytes = respMsg.getResponse();
+                        try {
+                            burp.IResponseInfo ri = helpers.analyzeResponse(respBytes);
+                            statusCode = ri.getStatusCode();
+                            int bodyOff = ri.getBodyOffset();
+                            bodyLen = respBytes.length - bodyOff;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    heavyOpenRows.add(new PortAttackRecord(
+                            s.port, injected, statusCode, elapsedMs, bodyLen,
+                            scanReq.clone(), respBytes != null ? respBytes.clone() : null));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
         // Push open ports into result table
+        final boolean fHeavyPortUi = heavyPortUi;
         SwingUtilities.invokeLater(() -> {
+            if (fHeavyPortUi) {
+                for (PortAttackRecord r : heavyOpenRows) {
+                    recordAttackRequest(r.port, r.url, r.status, r.elapsedMs, r.length, r.request, r.response, false);
+                }
+            }
             for (ScanSample s : opens) {
                 String note;
                 switch (mode) {
@@ -2212,6 +2392,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             }
             attackLogArea.append("Scan complete. Open/suspicious ports shown in the Results table.\n");
             scanRunning = false;
+            if (attackTable != null) {
+                SortableTableHelper.refreshSort(attackTable);
+            }
         });
     }
 
@@ -2413,10 +2596,10 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
      * Record an attack request/response into the Intruder-style attack window.
      */
     private void recordAttackRequest(int port, String url, int status, long elapsedMs, int length,
-                                     byte[] request, byte[] response) {
+                                     byte[] request, byte[] response, boolean refreshSort) {
         if (attackTableModel == null) return;
         attackTableModel.addAttack(port, url, status, elapsedMs, length, request, response);
-        if (attackTable != null) {
+        if (refreshSort && attackTable != null) {
             SortableTableHelper.refreshSort(attackTable);
         }
     }
@@ -2538,9 +2721,21 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
      */
     private void stopDosAttackWorkers() {
         dosStopRequested = true;
-        if (dosExecutor != null) {
-            dosExecutor.shutdownNow();
+        final ExecutorService exec = dosExecutor;
+        if (exec == null) {
+            return;
         }
+        new Thread(() -> {
+            exec.shutdown();
+            try {
+                if (!exec.awaitTermination(DOS_GRACEFUL_STOP_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                    exec.shutdownNow();
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                exec.shutdownNow();
+            }
+        }, "Ninja-SSRF-DoS-Stop").start();
     }
 
     /**
@@ -2560,7 +2755,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             return null;
         }
         return BurpParameterInjection.updateParameterValue(helpers, baseReq, orig, heavyRaw,
-                orig.getType() == IParameter.PARAM_URL);
+                orig.getType() == IParameter.PARAM_URL, true);
     }
 
     /**
@@ -2603,6 +2798,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             return;
         }
         final String heavyRaw = heavyUrl.trim();
+        dosAttackService = baseMsg.getHttpService();
 
         int threads = (Integer) dosThreadsSpinner.getValue();
         int maxRequests = (Integer) dosMaxRequestsSpinner.getValue();
@@ -2618,12 +2814,20 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
 
         byte[] baseReq = baseMsg.getRequest();
         java.util.concurrent.atomic.AtomicInteger counter = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.Semaphore inFlightGate = new java.util.concurrent.Semaphore(threads);
 
         for (int i = 0; i < threads; i++) {
             dosExecutor.submit(() -> {
                 while (!dosStopRequested && !Thread.currentThread().isInterrupted()) {
+                    try {
+                        inFlightGate.acquire();
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                     int idxReq = counter.getAndIncrement();
                     if (idxReq >= maxRequests) {
+                        inFlightGate.release();
                         break;
                     }
                     String injected = heavyRaw;
@@ -2640,6 +2844,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                             break;
                         }
 
+                        if (dosStopRequested || Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
                         long startNs = System.nanoTime();
                         IHttpRequestResponse respMsg = callbacks.makeHttpRequest(baseMsg.getHttpService(), dosReq);
                         long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
@@ -2673,6 +2880,9 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                                 dosAttackRequestArea.append("Error on request #" + fIndex + ": " + msgErr + "\n");
                             }
                         });
+                    }
+                    finally {
+                        inFlightGate.release();
                     }
                 }
             });
@@ -2725,6 +2935,11 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             dosAttackTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
             SortableTableHelper.install(dosAttackTable, 0, SortOrder.DESCENDING);
             dosAttackTable.getColumnModel().getColumn(0).setCellRenderer(SortableTableHelper.newViewRowNumberRenderer());
+            JPopupMenu dosMenu = new JPopupMenu();
+            JMenuItem sendToRepeaterItem = new JMenuItem("Send selected to Repeater");
+            sendToRepeaterItem.addActionListener(e -> sendSelectedDosAttackToRepeater());
+            dosMenu.add(sendToRepeaterItem);
+            dosAttackTable.setComponentPopupMenu(dosMenu);
             JScrollPane tableScroll = new JScrollPane(dosAttackTable);
             tableScroll.setBorder(BorderFactory.createTitledBorder("DoS requests"));
 
@@ -2815,6 +3030,133 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
         }
     }
 
+    private void downloadAttackDebugLog() {
+        JFileChooser fc = new JFileChooser();
+        fc.setDialogTitle("Save attack debug log");
+        fc.setSelectedFile(new File("attack-debug-log.txt"));
+        int choice = fc.showSaveDialog(this);
+        if (choice != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        File out = fc.getSelectedFile();
+        if (out == null) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder(64 * 1024);
+        sb.append("Ninja SSRF - Attack debug log\n");
+        sb.append("targets: ").append(targets.size()).append('\n');
+        sb.append("selectedTargetIndex: ").append(targetCombo != null ? targetCombo.getSelectedIndex() : -1).append('\n');
+        sb.append("activeAttackMode: ").append(activeAttackMode).append('\n');
+        sb.append('\n');
+
+        sb.append("=== Parameters to attack ===\n");
+        if (attackParamsModel != null) {
+            for (int i = 0; i < attackParamsModel.getRowCount(); i++) {
+                sb.append(i + 1).append(") ");
+                sb.append("target=").append(String.valueOf(attackParamsModel.getValueAt(i, 1))).append(", ");
+                sb.append("param=").append(String.valueOf(attackParamsModel.getValueAt(i, 2))).append(", ");
+                sb.append("location=").append(String.valueOf(attackParamsModel.getValueAt(i, 3))).append(", ");
+                sb.append("source=").append(String.valueOf(attackParamsModel.getValueAt(i, 4))).append('\n');
+            }
+        }
+        sb.append('\n');
+
+        sb.append("=== Internal/XSPA scan log ===\n");
+        if (attackLogArea != null) {
+            sb.append(attackLogArea.getText()).append('\n');
+        }
+
+        sb.append("=== DoS rows ===\n");
+        if (dosAttackTableModel != null) {
+            for (int i = 0; i < dosAttackTableModel.getRowCount(); i++) {
+                DosAttackRow r = dosAttackTableModel.getRow(i);
+                if (r == null) continue;
+                sb.append(i + 1).append(") req#=").append(r.index)
+                        .append(", status=").append(r.status)
+                        .append(", ms=").append(r.elapsedMs)
+                        .append(", len=").append(r.length)
+                        .append(", payload=").append(r.url).append('\n');
+                sb.append("-- DoS request --\n");
+                sb.append(r.request != null ? helpers.bytesToString(r.request) : "<null>").append('\n');
+                sb.append("-- DoS response --\n");
+                sb.append(r.response != null ? helpers.bytesToString(r.response) : "<null>").append("\n\n");
+            }
+        }
+
+        sb.append("=== File/metadata rows ===\n");
+        if (fileAttackTableModel != null) {
+            for (int i = 0; i < fileAttackTableModel.getRowCount(); i++) {
+                FileAttackRow r = fileAttackTableModel.getRow(i);
+                if (r == null) continue;
+                sb.append(i + 1).append(") target=").append(r.target)
+                        .append(", status=").append(r.status)
+                        .append(", ms=").append(r.elapsedMs)
+                        .append(", len=").append(r.length).append('\n');
+                sb.append("-- File request --\n");
+                sb.append(r.request != null ? helpers.bytesToString(r.request) : "<null>").append('\n');
+                sb.append("-- File response --\n");
+                sb.append(r.response != null ? helpers.bytesToString(r.response) : "<null>").append("\n\n");
+            }
+        }
+
+        sb.append("=== Open redirect rows ===\n");
+        if (openRedirectTableModel != null) {
+            for (int i = 0; i < openRedirectTableModel.getRowCount(); i++) {
+                RedirAttackRow r = openRedirectTableModel.getRow(i);
+                if (r == null) continue;
+                sb.append(i + 1).append(") req#=").append(r.index)
+                        .append(", param=").append(r.paramLabel)
+                        .append(", payload=").append(r.payloadShort)
+                        .append(", match=").append(r.matchWhere)
+                        .append(", status=").append(r.status)
+                        .append(", ms=").append(r.elapsedMs)
+                        .append(", len=").append(r.len).append('\n');
+                sb.append("-- Redirect request --\n");
+                sb.append(r.request != null ? helpers.bytesToString(r.request) : "<null>").append('\n');
+                sb.append("-- Redirect response --\n");
+                sb.append(r.response != null ? helpers.bytesToString(r.response) : "<null>").append("\n\n");
+            }
+        }
+
+        try {
+            Files.write(out.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+            JOptionPane.showMessageDialog(this, "Saved attack log:\n" + out.getAbsolutePath(),
+                    "Ninja SSRF", JOptionPane.INFORMATION_MESSAGE);
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Could not save log: " + ex.getMessage(),
+                    "Ninja SSRF", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    private void sendSelectedDosAttackToRepeater() {
+        if (dosAttackTable == null || dosAttackTableModel == null) return;
+        int viewRow = dosAttackTable.getSelectedRow();
+        if (viewRow < 0) return;
+        int modelRow = dosAttackTable.convertRowIndexToModel(viewRow);
+        DosAttackRow r = dosAttackTableModel.getRow(modelRow);
+        if (r == null || r.request == null || dosAttackService == null) return;
+        try {
+            for (java.lang.reflect.Method m : callbacks.getClass().getMethods()) {
+                if (!"sendToRepeater".equals(m.getName())) continue;
+                Class<?>[] params = m.getParameterTypes();
+                if (params.length == 5 && params[0] == String.class && params[1] == int.class
+                        && params[2] == boolean.class && params[3] == byte[].class && params[4] == String.class) {
+                    m.invoke(callbacks, dosAttackService.getHost(), dosAttackService.getPort(),
+                            "https".equalsIgnoreCase(dosAttackService.getProtocol()), r.request, "DoS #" + r.index);
+                    return;
+                }
+                if (params.length == 4 && params[0] == String.class && params[1] == int.class
+                        && params[2] == boolean.class && params[3] == byte[].class) {
+                    m.invoke(callbacks, dosAttackService.getHost(), dosAttackService.getPort(),
+                            "https".equalsIgnoreCase(dosAttackService.getProtocol()), r.request);
+                    return;
+                }
+            }
+        } catch (Exception ignored) {
+            // best-effort
+        }
+    }
+
     /**
      * Start the Internal file / metadata attack using the current configuration.
      */
@@ -2860,8 +3202,8 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             return;
         }
 
-        int threads = (Integer) fileThreadsSpinner.getValue();
-        int maxRequests = (Integer) fileMaxRequestsSpinner.getValue();
+        int threads = FILE_METADATA_ATTACK_THREADS;
+        int maxRequests = FILE_METADATA_ATTACK_MAX_REQUESTS;
 
         openFileAttackDialog(c.getMethod(), c.getUrl(), targetsToHit, threads, maxRequests);
 
@@ -3026,7 +3368,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
             fileAttackResponseArea.setText("");
         }
 
-        String label = String.format("Internal file/metadata target: [%s] %s  | threads=%d, maxRequests=%d, targets=%d",
+        String label = String.format("Internal file/metadata: [%s] %s  | %d threads, %d req cap, %d targets",
                 method, url, threads, maxRequests, targetsToHit.size());
         ((JLabel)((JPanel)fileAttackDialog.getContentPane().getComponent(0)).getComponent(0)).setText(label);
 
@@ -3335,6 +3677,11 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                                 int bodyOff = ri.getBodyOffset();
                                 bodyLen = respBytes.length - bodyOff;
                             } catch (Exception ignored) {
+                                statusCode = parseHttpStatusLine(respBytes, helpers);
+                                bodyLen = Math.max(0, respBytes.length);
+                            }
+                            if (statusCode < 0) {
+                                statusCode = parseHttpStatusLine(respBytes, helpers);
                             }
                         }
                         OpenRedirectDetector.MatchKind mk = OpenRedirectDetector.detect(canariesF, req, respBytes, helpers);
@@ -3609,7 +3956,7 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 case 4:
                     return r.matchWhere;
                 case 5:
-                    return r.status;
+                    return r.status < 0 ? "—" : String.valueOf(r.status);
                 case 6:
                     return r.elapsedMs;
                 case 7:
@@ -3625,9 +3972,10 @@ public class NinjaSSRFAttackTab extends JPanel implements ITab {
                 case 0:
                     return Long.class;
                 case 1:
-                case 5:
                 case 7:
                     return Integer.class;
+                case 5:
+                    return String.class;
                 case 6:
                     return Long.class;
                 case 2:

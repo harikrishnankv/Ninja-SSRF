@@ -6,9 +6,61 @@ Newest entries at the top. Use this format (one line per change set):
 
 ---
 
-2026-03-21 - Harikrishnan - `SortableTableHelper.newViewRowNumberRenderer`: override `setValue` so `#` cells stay 1..n by view row (model holds sort keys like `Long`); Analysis sorter listener `invokeLater` + `revalidate`.
+2026-04-13 - Harikrishnan - Internal/XSPA full port scans: throttle Swing log updates, cap worker pool size on large ranges, avoid per-port attack table rows and repeated table resorting, hash response bodies without full string conversion, and fill the attack table only for open/suspicious ports after detection (with a short re-probe) so Burp stays responsive.
 
-2026-03-21 - Harikrishnan - Analysis table: `#` column sortable by `insertionOrder` (default newest first); removed extra hidden column; cells still show 1..n by view row.
+2026-03-21 - Harikrishnan - Added downloadable debug logs in both modules: Analysis tab (`Download analysis log...`) and Attack workspace (`Download attack log...`) to capture rows + request/response snapshots for correlation troubleshooting.
+
+2026-03-21 - Harikrishnan - Bulk quick injection selection now uses Analysis detection metadata directly: exact param by name+offset first, then same-name params, with broad fallback only when Analysis has no detected param name.
+
+2026-03-21 - Harikrishnan - Bulk Auto Exploit from Analysis now prioritizes the exact detected Analysis parameter (name + offsets when available) for collaborator injection instead of broad fallback probing across all extracted params.
+
+2026-03-21 - Harikrishnan - Bulk Quick robustness: each selected request now always emits a result row (worker exceptions/failures included); RequestDispatcher now prefers exact param match by name+offset before fallback name match, improving payload injection reliability on multi-parameter requests.
+
+2026-03-21 - Harikrishnan - Bulk Quick detection now runs with up to 10 concurrent workers (thread cap) instead of strict one-by-one, while preserving per-request injected probe capture and status rows.
+
+2026-03-21 - Harikrishnan - Quick detection Status column now color-codes results: `Got interaction` = green, `No interaction` = red.
+
+2026-03-21 - Harikrishnan - Raw parameter offset injection now auto-fixes `Content-Length` when present (non-chunked), reducing false `No response` outcomes where Repeater worked after manual edits.
+
+2026-03-21 - Harikrishnan - Quick collaborator checks now wait/poll before final status: if response exists, waits +1s then polls; if no response, waits a few seconds and still polls Collaborator before marking `No interaction`.
+
+2026-03-21 - Harikrishnan - Exploiter request injection now uses `BurpParameterInjection.updateParameterValue` (same robust path as attack modules), so collaborator payload is correctly injected/displayed for JSON/XML/multipart params (e.g., `jwksUri`).
+
+2026-03-21 - Harikrishnan - DoS table now has explicit `Send selected to Repeater`, sending the exact stored injected request bytes (with collaborator/heavy payload) against the run’s target service.
+
+2026-03-21 - Harikrishnan - Quick single-request collaborator flow now sends one OOB probe per parameter (not two http/https variants) and preserves injected request bytes in results so collaborator payload is visible in Request view.
+
+2026-03-21 - Harikrishnan - Quick single-request Auto Exploit now always records row results (including failed/no-interaction) so URL/Status entries appear; Quick table now keeps `Parameter` column visible.
+
+2026-03-21 - Harikrishnan - DoS heavy-file reliability: Stop/Close now performs graceful shutdown first (waits before forced interrupt) to reduce status=0 from cut connections; added explicit in-flight gate so pending requests never exceed thread count while waiting for responses.
+
+2026-03-21 - Harikrishnan - Bulk Quick Auto Exploit now keeps injected probe requests (with collaborator payload), adds `Parameter` column in Quick view, and highlights injected parameter + collaborator payload in the request viewer on row click.
+
+2026-03-21 - Harikrishnan - Quick detection view now shows URL + Status (`Got interaction`/`No interaction`); clicking a row still shows request/response for that URL.
+
+2026-03-21 - Harikrishnan - Analysis right-click menu simplified to two entries only: `Auto exploit module` and `Attack module` (submenu of attacks); removed `Attack All` from Analysis context menu.
+
+2026-03-21 - Harikrishnan - Analysis multi-select Auto Exploit: opens SSRF Exploiter directly in Quick mode (no Param selector), auto-detects params per URL, runs collaborator-only checks, and shows per-URL SUCCESS/FAILED rows in the UI.
+
+2026-03-21 - Harikrishnan - Auto Exploit mode split: Quick = collaborator-only checks; Balanced/Aggressive restored to full checks (internal/encoding/metadata/protocol/DNS-rebinding + optional common port scan) with their prior UI options.
+
+2026-03-21 - Harikrishnan - Auto Exploit simplified to collaborator-only detection/execution; removed collaborator/port-specific option controls from the Exploiter UI (across Quick/Balanced/Aggressive modes).
+
+2026-03-21 - Harikrishnan - Auto Exploit now goes through Param selector (new "Run Auto Exploit SSRF" module/button uses selected target + selected parameters); replaced payload baseline/domain literals from `example.com` to `www.google.com`.
+
+2026-03-21 - Harikrishnan - Internal file/metadata: "Try all payloads" checkbox defaults to on.
+
+2026-03-21 - Harikrishnan - Internal file/metadata config: removed Threads / Max requests controls; fixed `FILE_METADATA_ATTACK_THREADS=10`, `FILE_METADATA_ATTACK_MAX_REQUESTS=200`.
+
+2026-03-21 - Harikrishnan - DoS URL params: `strictPercentEncodeUtf8` (RFC 3986 unreserved) + offset injection; skips Burp `buildParameter` for that path so values like `(MMA)` and `/` encode fully.
+
+2026-03-21 - Harikrishnan - Analysis `#`: show per-row `insertionOrder` in the cell (not 1..n rank); sort by `#` orders rows by that id (e.g. 200,199,198); other sorts keep each row’s id so the column is non-consecutive.
+
+2026-03-21 - Harikrishnan - Open redirect: hints via `JEditorPane` (Burp/FlatLAF shows raw HTML in `JLabel`); status column shows em dash when no response; `parseHttpStatusLine` fallback after `analyzeResponse`.
+
+2026-03-21 - Harikrishnan - `SortableTableHelper.newViewRowNumberRenderer`: override `setValue` (used on attack/result tables, not Analysis `#`).
+
+2026-03-21 - Harikrishnan - Analysis table: `#` column sortable by `insertionOrder` (default newest first); hidden-seq column removed earlier.
 
 2026-03-21 - Harikrishnan - Param selector: Burp JSON/XML/multipart parameters grouped under **Body params** (not Other); location labels JSON/XML/Multipart; `findParameterForAttackParam` matches those locations.
 
