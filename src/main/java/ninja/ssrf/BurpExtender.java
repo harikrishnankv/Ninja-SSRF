@@ -21,5 +21,22 @@ public class BurpExtender implements IBurpExtender {
 
         callbacks.printOutput("Ninja SSRF: Analysis tab — Pull new in-scope items, then attack from the table context menu. "
                 + "Extensions → Ninja SSRF lists each attack; Param selector opens with only that module after you add parameters.");
+        logLoadedJarPath(callbacks);
+    }
+
+    /** Helps verify Burp loaded the JAR you just built (path + size + mtime → Output tab). */
+    private static void logLoadedJarPath(IBurpExtenderCallbacks callbacks) {
+        try {
+            java.net.URL loc = BurpExtender.class.getProtectionDomain().getCodeSource().getLocation();
+            if (loc == null) return;
+            java.nio.file.Path p = java.nio.file.Paths.get(loc.toURI());
+            if (!java.nio.file.Files.isRegularFile(p)) return;
+            long len = java.nio.file.Files.size(p);
+            long mtime = java.nio.file.Files.getLastModifiedTime(p).toMillis();
+            callbacks.printOutput("Ninja SSRF: extension JAR = " + p.toAbsolutePath()
+                    + " (" + len + " bytes, " + new java.util.Date(mtime) + ")");
+        } catch (Exception ignored) {
+            /* e.g. dev classpath / IDE — no single JAR */
+        }
     }
 }

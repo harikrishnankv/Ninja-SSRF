@@ -4,3 +4,8 @@ build/
 out/
 *.iml
 .idea/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
